@@ -349,10 +349,25 @@ def get_training_job_checkpoints(job_id: str, request: Request):
             detail=f"Training job '{job_id}' not found.",
         )
 
-    checkpoints = orchestrator.get_job_checkpoints(valid_id)
+    model_name = job.get("model_name", "")
+    is_transformer = "transformer" in model_name.lower()
+    raw_checkpoints = orchestrator.get_job_checkpoints(valid_id)
+    enriched_checkpoints = []
+    for ckpt in raw_checkpoints:
+        item = dict(ckpt)
+        item["model_name"] = model_name
+        if is_transformer:
+            item["metric_label"] = "Val Perplexity"
+            item["val_perplexity"] = item.get("accuracy")
+        else:
+            item["metric_label"] = "Accuracy"
+            item["val_perplexity"] = None
+        enriched_checkpoints.append(item)
+
     return TrainingJobCheckpointsResponse(
         status="available",
         fetched_at=utc_now(),
         job_id=valid_id,
-        checkpoints=checkpoints,
+        model_name=model_name,
+        checkpoints=enriched_checkpoints,
     )

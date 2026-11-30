@@ -273,10 +273,16 @@ class TransformerTrainer:
         num_batches_per_epoch = len(self.train_loader)
         accum_steps = max(1, self.config.gradient_accumulation_steps)
         
-        # Calculate total optimizer steps expected
+        # Calculate total optimizer steps and token budget expected
         steps_per_epoch = math.ceil(num_batches_per_epoch / accum_steps)
         total_dataset_steps = target_epochs * steps_per_epoch
         total_expected_steps = min(max_steps, total_dataset_steps) if max_steps else total_dataset_steps
+        total_microbatches_all_epochs = num_batches_per_epoch * target_epochs
+        expected_microbatches = (
+            min(max_steps * accum_steps, total_microbatches_all_epochs)
+            if max_steps
+            else total_microbatches_all_epochs
+        )
         
         # Setup scheduler
         min_ratio = self.config.min_learning_rate / max(self.config.learning_rate, 1e-8)
@@ -449,8 +455,8 @@ class TransformerTrainer:
                         "total_tokens": self.total_tokens_processed,
                         "tokens_processed": self.total_tokens_processed,
                         "microbatches_processed": self.microbatches_processed,
-                        "total_microbatches": num_batches_per_epoch * target_epochs,
-                        "total_tokens_budget": total_expected_steps * (actual_accum * num_tokens),
+                        "total_microbatches": total_microbatches_all_epochs,
+                        "total_tokens_budget": expected_microbatches * num_tokens,
                         "step_duration_sec": round(step_elapsed, 4),
                         "elapsed_sec": elapsed_total,
                         "peak_vram_mb": vram["max_allocated_mb"],

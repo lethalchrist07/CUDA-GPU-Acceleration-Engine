@@ -261,6 +261,9 @@ class CheckpointMetadata(BaseModel):
     job_id: str
     epoch: int
     accuracy: float
+    val_perplexity: Optional[float] = None
+    metric_label: Optional[str] = None
+    model_name: Optional[str] = None
     checkpoint_path: str
     size_bytes: int
     sha256: str
@@ -271,6 +274,7 @@ class TrainingJobCheckpointsResponse(BaseModel):
     status: str = "available"
     fetched_at: str
     job_id: str
+    model_name: Optional[str] = None
     checkpoints: List[CheckpointMetadata]
 
 

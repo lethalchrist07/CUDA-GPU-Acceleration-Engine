@@ -14,14 +14,17 @@ import {
 
 interface CheckpointInspectorProps {
   jobId: string;
+  modelName?: string;
   onClose: () => void;
 }
 
 export const CheckpointInspector: React.FC<CheckpointInspectorProps> = ({
   jobId,
+  modelName,
   onClose,
 }) => {
   const [checkpoints, setCheckpoints] = useState<CheckpointMetadata[]>([]);
+  const [responseModelName, setResponseModelName] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
@@ -36,6 +39,7 @@ export const CheckpointInspector: React.FC<CheckpointInspectorProps> = ({
       .then((res) => {
         if (isMounted) {
           setCheckpoints(res.checkpoints);
+          setResponseModelName(res.model_name || null);
         }
       })
       .catch((err) => {
@@ -116,7 +120,14 @@ export const CheckpointInspector: React.FC<CheckpointInspectorProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {checkpoints.map((ckpt) => (
+              {checkpoints.map((ckpt) => {
+                const effectiveModelName = (ckpt.model_name || responseModelName || modelName || '').toLowerCase();
+                const isTransformer =
+                  ckpt.metric_label === 'Val Perplexity' ||
+                  (ckpt.val_perplexity !== undefined && ckpt.val_perplexity !== null) ||
+                  effectiveModelName.includes('transformer');
+                const pplValue = ckpt.val_perplexity ?? ckpt.accuracy;
+                return (
                 <div
                   key={ckpt.id}
                   className="p-4 rounded-xl bg-[#121519] border border-[#30353D] space-y-3 hover:border-[#76B900]/30 transition-colors"
@@ -124,13 +135,13 @@ export const CheckpointInspector: React.FC<CheckpointInspectorProps> = ({
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="px-2 py-0.5 rounded bg-[#76B900]/10 text-[#76B900] border border-[#76B900]/30 text-xs font-bold font-mono">
-                        {ckpt.checkpoint_path.includes('transformer') || jobId.includes('transformer')
+                        {isTransformer
                           ? `Step / Epoch ${ckpt.epoch}`
                           : `Epoch ${ckpt.epoch}`}
                       </span>
                       <span className="text-xs font-mono text-[#76B900] font-semibold">
-                        {ckpt.checkpoint_path.includes('transformer') || jobId.includes('transformer')
-                          ? `Val Perplexity: ${ckpt.accuracy > 0 ? ckpt.accuracy.toFixed(2) : '--'}`
+                        {isTransformer
+                          ? `Val Perplexity: ${pplValue > 0 ? pplValue.toFixed(2) : '--'}`
                           : `Accuracy: ${ckpt.accuracy.toFixed(2)}%`}
                       </span>
                     </div>
@@ -177,7 +188,8 @@ export const CheckpointInspector: React.FC<CheckpointInspectorProps> = ({
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

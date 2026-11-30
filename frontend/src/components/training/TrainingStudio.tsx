@@ -360,6 +360,7 @@ export const TrainingStudio: React.FC = () => {
       {inspectingCheckpointJobId && (
         <CheckpointInspector
           jobId={inspectingCheckpointJobId}
+          modelName={jobs.find((j) => j.job_id === inspectingCheckpointJobId)?.model_name}
           onClose={() => setInspectingCheckpointJobId(null)}
         />
       )}

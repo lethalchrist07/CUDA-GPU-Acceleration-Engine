@@ -192,6 +192,9 @@ export interface CheckpointMetadata {
   job_id: string;
   epoch: number;
   accuracy: number;
+  val_perplexity?: number | null;
+  metric_label?: string | null;
+  model_name?: string | null;
   val_loss?: number;
   perplexity?: number;
   tokens_processed?: number;
@@ -207,6 +210,7 @@ export interface TrainingJobCheckpointsResponse {
   status: string;
   fetched_at: string;
   job_id: string;
+  model_name?: string | null;
   checkpoints: CheckpointMetadata[];
 }
 
