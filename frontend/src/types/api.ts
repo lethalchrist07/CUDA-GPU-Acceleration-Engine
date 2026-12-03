@@ -134,7 +134,7 @@ export interface HardwareResponse {
 
 export interface ManifestCheck {
   path: string;
-  status: 'matched' | 'mismatch';
+  status: 'matched' | 'mismatch' | 'not_distributed';
   expected_sha256: string;
   actual_sha256: string | null;
 }
@@ -150,7 +150,11 @@ export interface ArtifactFile {
 export interface VerificationResponse {
   status: 'available' | 'unavailable' | 'degraded';
   fetched_at: string;
-  manifest_status: 'matched' | 'mismatch' | 'unavailable';
+  manifest_status: 'matched' | 'source_only_matched' | 'mismatch' | 'unavailable';
+  distributed_count?: number;
+  matched_count?: number;
+  mismatch_count?: number;
+  not_distributed_count?: number;
   checks: ManifestCheck[];
   artifacts: ArtifactFile[];
   warnings: string[];

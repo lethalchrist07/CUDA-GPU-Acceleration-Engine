@@ -97,3 +97,84 @@ def test_nvidia_unavailable_metric_remains_null():
     assert result["gpus"][0]["power_limit_w"] is None
     assert result["gpus"][0]["utilization_percent"] == 0
     assert result["gpus"][0]["memory_total_mib"] == 6144
+
+
+def _build_phase2_tree(tmp_path: Path, *, omit_excluded_binaries: bool = False) -> tuple[Path, dict[str, dict]]:
+    """Copy the 17-entry Phase 2 manifest and synthetic/real files into tmp_path."""
+    import hashlib
+    src_dir = ROOT / "results/phase2_verification_20261016"
+    dst_dir = tmp_path / "results/phase2_verification_20261016"
+    (dst_dir / "final_run").mkdir(parents=True)
+    (dst_dir / "final_run/benchmark_results.json").write_bytes((src_dir / "final_run/benchmark_results.json").read_bytes())
+    (dst_dir / "final_run/benchmark_results.csv").write_bytes((src_dir / "final_run/benchmark_results.csv").read_bytes())
+
+    orig_manifest = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
+    new_manifest: dict[str, dict] = {}
+    for rel, info in orig_manifest.items():
+        if omit_excluded_binaries and rel in ArtifactStore.SOURCE_EXCLUDED_BINARY_ARTIFACTS:
+            new_manifest[rel] = info
+            continue
+        src_file = ROOT / rel
+        dst_file = tmp_path / rel
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = src_file.read_bytes()
+        dst_file.write_bytes(payload)
+        new_manifest[rel] = {"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
+    (dst_dir / "manifest.json").write_text(json.dumps(new_manifest), encoding="utf-8")
+    return dst_dir, new_manifest
+
+
+def test_source_only_verification_when_three_designated_binaries_absent(tmp_path):
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["status"] == "available"
+    assert ver["manifest_status"] == "source_only_matched"
+    assert ver["distributed_count"] == 14
+    assert ver["matched_count"] == 14
+    assert ver["mismatch_count"] == 0
+    assert ver["not_distributed_count"] == 3
+    by_path = {c["path"]: c for c in ver["checks"]}
+    for rel in ArtifactStore.SOURCE_EXCLUDED_BINARY_ARTIFACTS:
+        assert by_path[rel]["status"] == "not_distributed"
+        assert by_path[rel]["actual_sha256"] is None
+
+
+def test_source_only_missing_included_artifact_reports_mismatch(tmp_path):
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    (tmp_path / "src/matmul.cu").unlink()
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    assert ver["mismatch_count"] == 1
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_source_only_corrupted_included_artifact_reports_mismatch(tmp_path):
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    (tmp_path / "src/matmul.cu").write_text("// tampered\n", encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    assert ver["mismatch_count"] == 1
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_corrupted_excluded_binary_still_reports_mismatch(tmp_path):
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    corrupt_exe = tmp_path / "bin/benchmark_suite.exe"
+    corrupt_exe.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_exe.write_bytes(b"MZ-corrupt")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["bin/benchmark_suite.exe"]["status"] == "mismatch"
+
+
+def test_unrelated_missing_executable_reports_mismatch(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    manifest["bin/gpu_check.exe"] = {"sha256": "0" * 64, "bytes": 123}
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["bin/gpu_check.exe"]["status"] == "mismatch"

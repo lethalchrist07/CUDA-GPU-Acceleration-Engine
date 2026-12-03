@@ -66,3 +66,23 @@ def test_security_headers_present_on_responses(client):
     assert res.headers["x-xss-protection"] == "1; mode=block"
     assert res.headers["referrer-policy"] == "strict-origin-when-cross-origin"
 
+
+def test_verification_api_exposes_source_only_status_and_classifications(tmp_path):
+    from backend.tests.test_data import _build_phase2_tree
+
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    with TestClient(create_app(tmp_path)) as test_client:
+        res = test_client.get("/api/verification")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["manifest_status"] == "source_only_matched"
+    assert body["distributed_count"] == 14
+    assert body["matched_count"] == 14
+    assert body["mismatch_count"] == 0
+    assert body["not_distributed_count"] == 3
+    statuses = {c["path"]: c["status"] for c in body["checks"]}
+    assert statuses["bin/benchmark_suite.exe"] == "not_distributed"
+    assert statuses["bin/benchmark_regression.exe"] == "not_distributed"
+    assert statuses["results/phase2_verification_20261016/original_run/benchmark_suite.exe"] == "not_distributed"
+    assert statuses["src/matmul.cu"] == "matched"
+

@@ -397,6 +397,12 @@ class ArtifactStore:
             _CATALOG_CACHE_MODE = settings.demo_mode
         return result
 
+    SOURCE_EXCLUDED_BINARY_ARTIFACTS = frozenset({
+        "bin/benchmark_suite.exe",
+        "bin/benchmark_regression.exe",
+        "results/phase2_verification_20261016/original_run/benchmark_suite.exe",
+    })
+
     def verification(self) -> dict[str, Any]:
         directory = self.phase2_directory()
         checks: list[dict[str, Any]] = []
@@ -405,18 +411,46 @@ class ArtifactStore:
             try:
                 manifest = read_json(self._inside_root(directory / "manifest.json"))
                 for relative, item in manifest.items():
+                    rel_norm = Path(relative).as_posix()
                     path = self._inside_root(self.root / relative)
-                    actual = digest(path) if path.is_file() else None
-                    checks.append({"path": relative, "status": "matched" if actual == item["sha256"] else "mismatch",
+                    if path.is_file():
+                        actual = digest(path)
+                        status = "matched" if actual == item["sha256"] else "mismatch"
+                    elif rel_norm in self.SOURCE_EXCLUDED_BINARY_ARTIFACTS:
+                        actual = None
+                        status = "not_distributed"
+                    else:
+                        actual = None
+                        status = "mismatch"
+                    checks.append({"path": relative, "status": status,
                                    "expected_sha256": item["sha256"], "actual_sha256": actual})
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 warnings.append(f"Manifest verification unavailable: {exc}")
         artifacts = [{"id": key, "name": path.name, "path": path.relative_to(self.root).as_posix(),
                       "size_bytes": path.stat().st_size, "download_url": f"/api/artifacts/{key}"}
                      for key, path in self.artifact_paths().items()]
+        matched_count = sum(1 for c in checks if c["status"] == "matched")
+        mismatch_count = sum(1 for c in checks if c["status"] == "mismatch")
+        not_distributed_count = sum(1 for c in checks if c["status"] == "not_distributed")
+        distributed_count = len(checks) - not_distributed_count
+        if not checks:
+            manifest_status = "unavailable"
+        elif mismatch_count > 0:
+            manifest_status = "mismatch"
+        elif not_distributed_count > 0:
+            manifest_status = "source_only_matched"
+            warnings.append(
+                f"Source-only verification: {matched_count}/{distributed_count} distributed artifacts matched; "
+                f"{not_distributed_count} compiled benchmark executable(s) are intentionally excluded."
+            )
+        else:
+            manifest_status = "matched"
         return {"status": "available" if directory else "unavailable", "fetched_at": utc_now(),
-                "manifest_status": ("matched" if checks and all(c["status"] == "matched" for c in checks)
-                                    else "mismatch" if checks else "unavailable"),
+                "manifest_status": manifest_status,
+                "distributed_count": distributed_count,
+                "matched_count": matched_count,
+                "mismatch_count": mismatch_count,
+                "not_distributed_count": not_distributed_count,
                 "checks": checks, "artifacts": artifacts, "warnings": warnings}
 
     def overview(self) -> dict[str, Any]:

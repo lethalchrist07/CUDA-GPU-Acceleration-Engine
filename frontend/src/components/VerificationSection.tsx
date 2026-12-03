@@ -34,7 +34,16 @@ export const VerificationSection: React.FC<VerificationSectionProps> = ({ data, 
   const checks = data.checks || [];
   const artifacts = data.artifacts || [];
   const matchedCount = checks.filter(c => c.status === 'matched').length;
-  const isAllMatched = checks.length > 0 && matchedCount === checks.length;
+  const mismatchCount = checks.filter(c => c.status === 'mismatch').length;
+  const notDistributedCount = checks.filter(c => c.status === 'not_distributed').length;
+  const distributedCount = checks.length - notDistributedCount;
+  const distributedPct = distributedCount > 0 ? Math.round((matchedCount / distributedCount) * 100) : 0;
+  const isSourceOnlyMatched = data.manifest_status === 'source_only_matched' || (
+    mismatchCount === 0 && notDistributedCount > 0 && matchedCount === distributedCount && distributedCount > 0
+  );
+  const isAllMatched = data.manifest_status === 'matched' || (
+    checks.length > 0 && matchedCount === checks.length
+  );
 
   const handleCopy = (hash: string) => {
     navigator.clipboard.writeText(hash);
@@ -69,12 +78,26 @@ export const VerificationSection: React.FC<VerificationSectionProps> = ({ data, 
         </div>
 
         <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-mono font-medium border self-start sm:self-auto ${
-          isAllMatched
-            ? 'bg-[#4ADE80]/10 text-[#4ADE80] border-[#4ADE80]/30'
-            : 'bg-[#FBBF24]/10 text-[#FBBF24] border-[#FBBF24]/30'
+          mismatchCount > 0
+            ? 'bg-[#FB7185]/10 text-[#FB7185] border-[#FB7185]/30'
+            : isAllMatched || isSourceOnlyMatched
+              ? 'bg-[#4ADE80]/10 text-[#4ADE80] border-[#4ADE80]/30'
+              : 'bg-[#FBBF24]/10 text-[#FBBF24] border-[#FBBF24]/30'
         }`}>
-          <ShieldCheck className="w-4 h-4 text-[#4ADE80]" />
-          <span>{matchedCount} / {checks.length} Manifest Hashes Matched (100%)</span>
+          {mismatchCount > 0 ? (
+            <AlertTriangle className="w-4 h-4 text-[#FB7185]" />
+          ) : (
+            <ShieldCheck className={`w-4 h-4 ${isAllMatched || isSourceOnlyMatched ? 'text-[#4ADE80]' : 'text-[#FBBF24]'}`} />
+          )}
+          <span>
+            {mismatchCount > 0
+              ? `${mismatchCount} Hash Mismatch(es) • ${matchedCount} / ${distributedCount} Distributed Matched (${distributedPct}%)`
+              : isSourceOnlyMatched
+                ? `Source-Only Verified: ${matchedCount} / ${distributedCount} Distributed Matched (${distributedPct}%)`
+                : isAllMatched
+                  ? `${matchedCount} / ${checks.length} Manifest Hashes Matched (${distributedPct}%)`
+                  : 'Manifest Verification Unavailable'}
+          </span>
         </span>
       </div>
 
@@ -87,11 +110,33 @@ export const VerificationSection: React.FC<VerificationSectionProps> = ({ data, 
             Phase 2 Manifest Integrity
           </span>
           <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-bold text-[#4ADE80] font-mono">17 / 17</span>
-            <span className="text-xs text-[#A6ADB7] font-mono">Verified</span>
+            <span className={`text-3xl font-bold font-mono ${
+              mismatchCount > 0
+                ? 'text-[#FB7185]'
+                : isAllMatched || isSourceOnlyMatched
+                  ? 'text-[#4ADE80]'
+                  : 'text-[#FBBF24]'
+            }`}>
+              {distributedCount > 0 ? `${matchedCount} / ${distributedCount}` : '0 / 0'}
+            </span>
+            <span className="text-xs text-[#A6ADB7] font-mono">
+              {mismatchCount > 0
+                ? 'Mismatch'
+                : isSourceOnlyMatched
+                  ? 'Source-Only Verified'
+                  : isAllMatched
+                    ? 'Verified'
+                    : 'Unavailable'}
+            </span>
           </div>
-          <span className="text-[11px] text-[#6B7280]">
-            0 Hash Drift Detected
+          <span className={`text-[11px] ${mismatchCount > 0 ? 'text-[#FB7185]' : 'text-[#6B7280]'}`}>
+            {mismatchCount > 0
+              ? `${mismatchCount} Hash Drift / Missing Detected`
+              : notDistributedCount > 0
+                ? `0 Hash Drift • ${notDistributedCount} Binaries Not Distributed`
+                : checks.length > 0
+                  ? '0 Hash Drift Detected'
+                  : 'No Manifest Checks Loaded'}
           </span>
         </div>
 
@@ -175,6 +220,10 @@ export const VerificationSection: React.FC<VerificationSectionProps> = ({ data, 
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-sans bg-[#4ADE80]/10 text-[#4ADE80] font-medium border border-[#4ADE80]/25">
                         <CheckCircle2 className="w-3 h-3 text-[#4ADE80]" />
                         MATCHED
+                      </span>
+                    ) : chk.status === 'not_distributed' ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-sans bg-[#FBBF24]/10 text-[#FBBF24] font-medium border border-[#FBBF24]/25">
+                        NOT DISTRIBUTED
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-sans bg-[#FB7185]/10 text-[#FB7185] font-medium border border-[#FB7185]/25">
