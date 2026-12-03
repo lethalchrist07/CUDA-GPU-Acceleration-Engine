@@ -103,12 +103,15 @@ export const App: React.FC = () => {
 
   const [recentJob, setRecentJob] = useState<TrainingJobResponse | null>(null);
 
-  // Health check
+  // Health check & session/CSRF sync
   const checkHealth = useCallback(async () => {
     try {
       const h = await api.getHealth();
       setHealth(h);
       setHealthError(false);
+      if (h.mode === 'owner') {
+        await api.getOwnerSession().catch(() => {});
+      }
     } catch (err: any) {
       // Differentiate genuine backend network/server drop from auth redirects or app responses
       if (err?.isNetworkError || (err?.status && [502, 503, 504].includes(err.status))) {

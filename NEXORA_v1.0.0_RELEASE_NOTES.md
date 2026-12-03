@@ -4,7 +4,7 @@
 **Release Date:** November 8, 2026  
 **Target Hardware:** NVIDIA GeForce RTX 3050 Laptop GPU 6GB (Ampere GA107, SM 8.6)  
 **Host Platform:** Windows 11 Home 64-bit / Linux x86_64, CUDA 12.4, PyTorch 2.6.0+cu124  
-**License:** MIT License (Software Source Code) | CC-BY-4.0 (NEXORA GPT-86.8M Model Weights; Release Auth Pending)  
+**License:** MIT License (Software Source Code) | CC-BY-4.0 (NEXORA GPT-86.8M Model Weights; Public Release Authorized Nov 24, 2026)
 **Distribution Archive:** `dist/cuda-acceleration-engine-v1.0.0-rc4-source.zip`  
 **Distribution Checksum:** `DBDD670654F15955FEF46F9CEF9EB5E8E5CDCDD7E2ECB407C566C28EDECB5AF0`  
 
@@ -29,13 +29,13 @@ The platform couples a high-throughput **FastAPI** asynchronous backend service 
 ### 2.2 Foundation Model Architecture & Inference Runtime
 - **NEXORA GPT-86.8M Pretrained Foundation Model:**
   - 12 Decoder Layers, 12 Attention Heads, $d_{\text{model}}=768$, $d_{\text{ff}}=3072$, Context Length $T=256$, Vocabulary $V=2048$.
-  - Fully converged and certified: pre-trained on **50,004,608 tokens** across **12,208 optimizer steps** to a validation loss of **1.9383** (Perplexity **6.95**).
+  - Fully converged and certified: pre-trained on **50,001,920 cumulative tokens** across **12,208 optimizer steps** (best checkpoint at **Step 12,000 / 49,149,952 tokens** with validation loss of **1.9383**, Perplexity **6.95**).
   - Status: **Production Ready** (`is_partially_trained: false`).
-  - High-Speed KV-Cache Generation: Sustained **54.1 – 56.6 tokens/second** on RTX 3050 Laptop GPU with a minimal **343.64 MB** VRAM footprint.
+  - High-Speed KV-Cache Generation: Sustained **54.1 – 56.6 tokens/second** on RTX 3050 Laptop GPU with a minimal **343.64 MB** peak inference VRAM footprint (**344.82 MB** baseline/cleanup measurement).
 - **Seamless CPU Fallback Runtime:**
   - Full architectural fallback to system host CPU (`device: "cpu"`), requiring **0.0 MB VRAM** and delivering 2.9 tokens/second for testing and non-GPU environments.
 - **Scientific Lineage Disclosure & Pilot Model Restriction:**
-  - Checkpoint for **NEXORA GPT-100M Pilot** (85.94M active parameters, 15 steps trained, loss 5.3174) is classified strictly as **Internal Engineering Material** and is **withheld from public release**.
+  - Checkpoint for **NEXORA GPT-100M Pilot** (85.94M active parameters, 15 steps / 11,520 tokens trained, Step 15 final training loss 5.3174; Step 10 best checkpoint at 7,936 `total_tokens` / 7,680 step budget with validation loss 5.6888) is classified strictly as **Internal Engineering Material** and is **withheld from public release**.
   - Transparently categorized as an exploratory feasibility prototype (`is_partially_trained: true`), preserving internal research records while preventing misleading production claims.
 
 ### 2.3 Training Studio & Comparative Laboratory
@@ -87,8 +87,8 @@ pip install -r requirements.txt
 pip check
 ```
 
-### 4.2 External Model Weights Placement (Intended Public Release — Pending Final Release Authorization)
-Because binary weight files exceed GitHub repository limits (>100 MB each), placement instructions for the intended public release model checkpoint are provided below (public hosting and external download remain on hold pending final Project Owner release authorization):
+### 4.2 External Model Weights Placement (Public Release Authorized — CC-BY-4.0)
+Because binary weight files exceed GitHub repository limits (>100 MB each), placement instructions for the public release model checkpoint (authorized by the Project Owner on November 24, 2026) are provided below:
 ```powershell
 mkdir -p checkpoints/transformer/pretraining_50m_campaign
 
@@ -171,7 +171,7 @@ All metrics were captured empirically on the certified physical RTX 3050 Laptop 
 
 **Dual-Regime Licensing:**
 - **Software Source Code & Custom CUDA Kernels:** Licensed under the **MIT License** (Copyright © 2026 CUDA GPU Acceleration Engine Contributors) — see [LICENSE](LICENSE).
-- **NEXORA GPT-86.8M Model Weights:** Governed by **Creative Commons Attribution 4.0 International (CC-BY-4.0)** — see [MODEL_CARD.md](MODEL_CARD.md) (Intended distribution: Public; Final release authorization: Pending).
+- **NEXORA GPT-86.8M Model Weights:** Governed by **Creative Commons Attribution 4.0 International (CC-BY-4.0)** — see [MODEL_CARD.md](MODEL_CARD.md) (Public distribution authorized by Project Owner on November 24, 2026).
 - **NEXORA GPT-100M Pilot Checkpoint:** Internal engineering material (withheld from public distribution).
 
 All third-party libraries (PyTorch, FastAPI, React, Vite, Tailwind CSS, Lucide) are distributed in accordance with their respective permissive open-source licenses.

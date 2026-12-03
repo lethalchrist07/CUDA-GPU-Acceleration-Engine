@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { SectionTab } from '../types/navigation';
 import { HealthResponse, HardwareResponse } from '../types/api';
-import { getOwnerKey, setOwnerKey } from '../services/api';
+import { api } from '../services/api';
 
 interface CommandBarProps {
   activeTab: SectionTab;
@@ -56,8 +56,10 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onRefreshHealth,
 }) => {
   const [showOwnerModal, setShowOwnerModal] = useState(false);
-  const [ownerKeyInput, setOwnerKeyInput] = useState(() => getOwnerKey() || '');
+  const [ownerKeyInput, setOwnerKeyInput] = useState('');
   const [authMsg, setAuthMsg] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   // Keyboard shortcut: Ctrl+Shift+O to toggle Owner Mode authentication dialog
   useEffect(() => {
@@ -71,25 +73,48 @@ export const CommandBar: React.FC<CommandBarProps> = ({
     return () => window.removeEventListener('keydown', handleKey);
   }, []);
 
-  const handleSaveKey = () => {
-    setOwnerKey(ownerKeyInput);
-    setAuthMsg('Owner Key saved. Refreshing session...');
-    onRefreshHealth?.();
-    setTimeout(() => {
-      setAuthMsg(null);
-      setShowOwnerModal(false);
-    }, 800);
+  const handleSaveKey = async () => {
+    if (!ownerKeyInput.trim()) {
+      setAuthError('Please enter your Owner Secret Key.');
+      return;
+    }
+    setAuthSubmitting(true);
+    setAuthError(null);
+    setAuthMsg(null);
+    try {
+      await api.loginOwnerSession(ownerKeyInput);
+      setOwnerKeyInput('');
+      setAuthMsg('Owner session established.');
+      onRefreshHealth?.();
+      setTimeout(() => {
+        setAuthMsg(null);
+        setShowOwnerModal(false);
+      }, 700);
+    } catch (err: any) {
+      setAuthError(err?.message || 'Authentication failed.');
+    } finally {
+      setAuthSubmitting(false);
+    }
   };
 
-  const handleClearKey = () => {
-    setOwnerKey(null);
-    setOwnerKeyInput('');
-    setAuthMsg('Owner key cleared. Public demo restored.');
-    onRefreshHealth?.();
-    setTimeout(() => {
-      setAuthMsg(null);
-      setShowOwnerModal(false);
-    }, 800);
+  const handleClearKey = async () => {
+    setAuthSubmitting(true);
+    setAuthError(null);
+    setAuthMsg(null);
+    try {
+      await api.logoutOwnerSession();
+    } catch {
+      // Even if network fails, clear local input state
+    } finally {
+      setOwnerKeyInput('');
+      setAuthSubmitting(false);
+      setAuthMsg('Session locked. Public demo restored.');
+      onRefreshHealth?.();
+      setTimeout(() => {
+        setAuthMsg(null);
+        setShowOwnerModal(false);
+      }, 700);
+    }
   };
 
   const currentSection = SECTION_TITLES[activeTab] || SECTION_TITLES.overview;
@@ -286,19 +311,25 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             <div className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-[#A6ADB7] mb-1">
-                  Owner Secret Key (Header: X-Owner-Key)
+                  Owner Secret Key (Server HttpOnly Session)
                 </label>
                 <input
                   type="password"
                   value={ownerKeyInput}
                   onChange={(e) => setOwnerKeyInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSaveKey();
+                    if (e.key === 'Enter' && !authSubmitting) handleSaveKey();
                   }}
                   placeholder="Enter CUDA_ENGINE_OWNER_KEY..."
                   className="w-full px-3 py-2 rounded-lg bg-[#0D0F12] border border-[#30353D] text-[#F5F5F4] placeholder-[#4A5568] text-xs font-mono focus:outline-none focus:border-[#38BDF8]"
                 />
               </div>
+
+              {authError && (
+                <div className="text-xs font-mono text-[#FB7185] py-1">
+                  {authError}
+                </div>
+              )}
 
               {authMsg && (
                 <div className="text-xs font-mono text-[#76B900] py-1">
@@ -309,8 +340,9 @@ export const CommandBar: React.FC<CommandBarProps> = ({
               <div className="flex items-center justify-between gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={authSubmitting}
                   onClick={handleClearKey}
-                  className="px-3 py-1.5 rounded-lg border border-[#FB7185]/40 text-[#FB7185] hover:bg-[#FB7185]/10 text-xs font-medium transition-colors cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg border border-[#FB7185]/40 text-[#FB7185] hover:bg-[#FB7185]/10 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
                 >
                   Clear / Lock
                 </button>
@@ -324,10 +356,11 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={authSubmitting}
                     onClick={handleSaveKey}
-                    className="px-4 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#08090B] text-xs font-semibold transition-colors cursor-pointer"
+                    className="px-4 py-1.5 rounded-lg bg-[#38BDF8] hover:bg-[#0EA5E9] text-[#08090B] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    Authenticate
+                    {authSubmitting ? 'Authenticating...' : 'Authenticate'}
                   </button>
                 </div>
               </div>

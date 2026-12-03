@@ -43,27 +43,24 @@ export function getApiBase(): string {
   return '/api';
 }
 
-export function getOwnerKey(): string | null {
-  if (typeof window !== 'undefined') {
-    // Purge any legacy localStorage entry
-    if (localStorage.getItem('nexora_owner_key')) {
-      localStorage.removeItem('nexora_owner_key');
-    }
-    return sessionStorage.getItem('nexora_owner_key') || null;
+// Purge any legacy browser-stored owner keys from prior versions
+if (typeof window !== 'undefined') {
+  try {
+    localStorage.removeItem('nexora_owner_key');
+    sessionStorage.removeItem('nexora_owner_key');
+  } catch {
+    // Ignore storage access errors
   }
-  return null;
 }
 
-export function setOwnerKey(key: string | null): void {
-  if (typeof window !== 'undefined') {
-    // Purge any legacy localStorage entry
-    localStorage.removeItem('nexora_owner_key');
-    if (key && key.trim()) {
-      sessionStorage.setItem('nexora_owner_key', key.trim());
-    } else {
-      sessionStorage.removeItem('nexora_owner_key');
-    }
-  }
+let inMemoryCsrfToken: string | null = null;
+
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken;
+}
+
+export function clearCsrfToken(): void {
+  inMemoryCsrfToken = null;
 }
 
 export interface ApiError extends Error {
@@ -79,10 +76,6 @@ async function fetchJson<T>(endpoint: string): Promise<T> {
     Accept: 'application/json',
     'ngrok-skip-browser-warning': 'true',
   };
-  const ownerKey = getOwnerKey();
-  if (ownerKey) {
-    headers['X-Owner-Key'] = ownerKey;
-  }
   try {
     response = await fetch(`${baseUrl}${endpoint}`, {
       credentials: 'include',
@@ -132,9 +125,8 @@ async function postJson<T, B = Record<string, any>>(endpoint: string, body?: B):
     Accept: 'application/json',
     'ngrok-skip-browser-warning': 'true',
   };
-  const ownerKey = getOwnerKey();
-  if (ownerKey) {
-    headers['X-Owner-Key'] = ownerKey;
+  if (inMemoryCsrfToken) {
+    headers['X-CSRF-Token'] = inMemoryCsrfToken;
   }
   try {
     response = await fetch(`${baseUrl}${endpoint}`, {
@@ -180,6 +172,28 @@ async function postJson<T, B = Record<string, any>>(endpoint: string, body?: B):
 }
 
 export const api = {
+  // Server-Managed Owner Session & CSRF
+  getOwnerSession: async (): Promise<{ authenticated: boolean; mode: string; expires_at?: number; csrf_token?: string }> => {
+    const res = await fetchJson<{ authenticated: boolean; mode: string; expires_at?: number; csrf_token?: string }>('/auth/session');
+    inMemoryCsrfToken = res.authenticated && res.csrf_token ? res.csrf_token : null;
+    return res;
+  },
+  loginOwnerSession: async (ownerKey: string): Promise<{ authenticated: boolean; mode: string; expires_at?: number; csrf_token?: string }> => {
+    const res = await postJson<{ authenticated: boolean; mode: string; expires_at?: number; csrf_token?: string }, { owner_key: string }>(
+      '/auth/session',
+      { owner_key: ownerKey }
+    );
+    inMemoryCsrfToken = res.authenticated && res.csrf_token ? res.csrf_token : null;
+    return res;
+  },
+  logoutOwnerSession: async (): Promise<{ authenticated: boolean; mode: string }> => {
+    try {
+      return await postJson<{ authenticated: boolean; mode: string }>('/auth/logout', {});
+    } finally {
+      inMemoryCsrfToken = null;
+    }
+  },
+
   // Core System & Telemetry
   getHealth: () => fetchJson<HealthResponse>('/health'),
   getOverview: () => fetchJson<OverviewResponse>('/overview'),

@@ -1,59 +1,65 @@
 """
-NEXORA v1.0.0 — Stage 9D: Authentication Rate-Limiter Concurrency Regression Tests
+NEXORA v1.0.0 — Stage 9D: Authentication Rate-Limiter Concurrency Regression Tests (Session-Migrated)
 Deterministic verification of thread-safe atomic check-and-record operations
 preventing TOCTOU race conditions under high-concurrency authentication bursts.
 """
-import concurrent.futures
+import os
 import threading
-from collections import deque
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import HTTPException, status
+from fastapi import HTTPException
 
 from backend.auth import (
     AUTH_RATE_LIMITER,
-    AuthRateLimiter,
-    is_owner_authorized,
+    OWNER_SESSION_MANAGER,
+    authenticate_owner_login,
 )
+from backend.config import reload_settings
 
 
 TEST_KEY = "test-secret-owner-key-stage9d-concurrency-32char"
+TEST_SESSION_SECRET = "test-session-secret-stage9d-concurrency-32char"
 
 
 @pytest.fixture(autouse=True)
 def reset_rate_limiter():
-    """Ensure a clean rate limiter state for every test."""
+    """Ensure a clean rate limiter and session state for every test."""
     AUTH_RATE_LIMITER.reset()
+    OWNER_SESSION_MANAGER.reset()
     yield
     AUTH_RATE_LIMITER.reset()
+    OWNER_SESSION_MANAGER.reset()
 
 
-def make_mock_request(client_ip: str, token: str) -> MagicMock:
-    """Create a mock Request with specified client IP and X-Owner-Key."""
+def make_mock_request(client_ip: str) -> MagicMock:
+    """Create a mock Request with specified client IP and trusted Host."""
     req = MagicMock()
     req.client.host = client_ip
-    req.headers = {
-        "x-owner-key": token,
-    }
+    req.headers = {"host": "127.0.0.1:8000"}
     return req
 
 
-def make_mock_settings(owner_key: str = TEST_KEY) -> MagicMock:
-    """Create mock settings with specified owner key."""
+def make_mock_settings(owner_key: str = TEST_KEY, session_secret: str = TEST_SESSION_SECRET) -> MagicMock:
+    """Create mock settings with specified owner key and session secret."""
     settings = MagicMock()
     settings.owner_key = owner_key
+    settings.session_secret = session_secret
+    settings.session_ttl_seconds = 3600
+    settings.trusted_hosts = ["127.0.0.1", "localhost", "testserver"]
+    settings.cors_origins = []
+    settings.cors_origin_regex = ""
     return settings
 
 
 class TestRateLimiterConcurrency:
-    """Deterministic concurrency tests for atomic check-and-record rate limiter."""
+    """Deterministic concurrency tests for atomic check-and-record rate limiter on login."""
 
     def test_01_concurrent_failed_attempts_cannot_exceed_limit(self):
         """
-        Verify that 30 simultaneous failed auth attempts from the same IP cannot
+        Verify that 30 simultaneous failed login attempts from the same IP cannot
         bypass the 10-attempt limit through a check-then-record race.
-        Precisely 10 attempts must be recorded as failures (returning False),
+        Precisely 10 attempts must return HTTP 401 (failures recorded),
         and precisely 20 attempts must be blocked with HTTP 429.
         """
         num_threads = 30
@@ -65,15 +71,15 @@ class TestRateLimiterConcurrency:
         lock = threading.Lock()
 
         def worker(thread_idx: int):
-            req = make_mock_request(client_ip, f"invalid-token-{thread_idx}")
-            barrier.wait()  # Synchronize release of all threads simultaneously
+            req = make_mock_request(client_ip)
+            barrier.wait()
             try:
-                outcome = is_owner_authorized(req, settings=settings)
+                authenticate_owner_login(req, f"invalid-token-{thread_idx}", settings=settings)
                 with lock:
-                    results.append(("OK", outcome))
+                    results.append(("200", 200, None))
             except HTTPException as exc:
                 with lock:
-                    results.append(("429", exc.status_code, exc.headers.get("Retry-After")))
+                    results.append((str(exc.status_code), exc.status_code, exc.headers.get("Retry-After") if exc.headers else None))
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(num_threads)]
         for t in threads:
@@ -81,56 +87,41 @@ class TestRateLimiterConcurrency:
         for t in threads:
             t.join()
 
-        # Categorize outcomes
-        ok_results = [r for r in results if r[0] == "OK"]
-        rate_limited_results = [r for r in results if r[0] == "429"]
+        failed_401 = [r for r in results if r[1] == 401]
+        rate_limited_429 = [r for r in results if r[1] == 429]
 
-        # Assert exactly 10 failed attempts were evaluated and recorded
-        assert len(ok_results) == 10, f"Expected 10 failed attempts, got {len(ok_results)}"
-        assert all(outcome is False for _, outcome in ok_results)
-
-        # Assert exactly 20 attempts were immediately blocked by HTTP 429
-        assert len(rate_limited_results) == 20, f"Expected 20 429s, got {len(rate_limited_results)}"
-        for _, status_code, retry_after in rate_limited_results:
+        assert len(failed_401) == 10, f"Expected 10 401s, got {len(failed_401)}"
+        assert len(rate_limited_429) == 20, f"Expected 20 429s, got {len(rate_limited_429)}"
+        for _, status_code, retry_after in rate_limited_429:
             assert status_code == 429
             assert retry_after is not None
-            assert int(retry_after) > 0 and int(retry_after) <= 300
+            assert 0 < int(retry_after) <= 300
 
-        # Verify internal history count is strictly capped at 10
         assert len(AUTH_RATE_LIMITER._failures[client_ip]) == 10
 
     def test_02_subsequent_attempts_remain_rate_limited(self):
-        """
-        After 10 failures have been recorded within the window, all subsequent
-        attempts (whether sequential or concurrent) receive HTTP 429.
-        """
+        """After 10 failures have been recorded within the window, subsequent attempts receive HTTP 429."""
         client_ip = "198.51.100.51"
         settings = make_mock_settings()
 
-        # Exhaust 10 attempts
         for i in range(10):
-            req = make_mock_request(client_ip, f"wrong-{i}")
-            assert is_owner_authorized(req, settings=settings) is False
+            req = make_mock_request(client_ip)
+            with pytest.raises(HTTPException) as exc_info:
+                authenticate_owner_login(req, f"wrong-{i}", settings=settings)
+            assert exc_info.value.status_code == 401
 
-        # Next sequential attempt must receive 429
-        with pytest.raises(HTTPException) as exc_info:
-            req_11 = make_mock_request(client_ip, "wrong-11")
-            is_owner_authorized(req_11, settings=settings)
-
-        assert exc_info.value.status_code == 429
-        assert "Retry-After" in exc_info.value.headers
-        assert int(exc_info.value.headers["Retry-After"]) > 0
+        with pytest.raises(HTTPException) as exc_11:
+            authenticate_owner_login(make_mock_request(client_ip), "wrong-11", settings=settings)
+        assert exc_11.value.status_code == 429
+        assert "Retry-After" in exc_11.value.headers
+        assert int(exc_11.value.headers["Retry-After"]) > 0
 
     def test_03_separate_client_ips_remain_independently_limited_under_concurrency(self):
-        """
-        Concurrent authentication attempts from independent client IPs
-        must be tracked and limited independently without cross-IP interference.
-        """
+        """Concurrent login attempts from independent client IPs are tracked and limited independently."""
         ip1 = "198.51.100.61"
         ip2 = "198.51.100.62"
         threads_per_ip = 25
-        total_threads = threads_per_ip * 2
-        barrier = threading.Barrier(total_threads)
+        barrier = threading.Barrier(threads_per_ip * 2)
         settings = make_mock_settings()
 
         results_ip1 = []
@@ -138,101 +129,79 @@ class TestRateLimiterConcurrency:
         lock = threading.Lock()
 
         def worker(ip: str, idx: int):
-            req = make_mock_request(ip, f"bad-key-{idx}")
+            req = make_mock_request(ip)
             barrier.wait()
             try:
-                outcome = is_owner_authorized(req, settings=settings)
-                with lock:
-                    if ip == ip1:
-                        results_ip1.append(("OK", outcome))
-                    else:
-                        results_ip2.append(("OK", outcome))
+                authenticate_owner_login(req, f"bad-key-{idx}", settings=settings)
             except HTTPException as exc:
                 with lock:
                     if ip == ip1:
-                        results_ip1.append(("429", exc.status_code))
+                        results_ip1.append(exc.status_code)
                     else:
-                        results_ip2.append(("429", exc.status_code))
+                        results_ip2.append(exc.status_code)
 
         threads = []
         for i in range(threads_per_ip):
             threads.append(threading.Thread(target=worker, args=(ip1, i)))
             threads.append(threading.Thread(target=worker, args=(ip2, i)))
-
         for t in threads:
             t.start()
         for t in threads:
             t.join()
 
-        # Both IPs must record exactly 10 failures and 15 rate-limits
-        ok_ip1 = [r for r in results_ip1 if r[0] == "OK"]
-        ratelimit_ip1 = [r for r in results_ip1 if r[0] == "429"]
-        assert len(ok_ip1) == 10
-        assert len(ratelimit_ip1) == 15
-
-        ok_ip2 = [r for r in results_ip2 if r[0] == "OK"]
-        ratelimit_ip2 = [r for r in results_ip2 if r[0] == "429"]
-        assert len(ok_ip2) == 10
-        assert len(ratelimit_ip2) == 15
-
+        assert results_ip1.count(401) == 10
+        assert results_ip1.count(429) == 15
+        assert results_ip2.count(401) == 10
+        assert results_ip2.count(429) == 15
         assert len(AUTH_RATE_LIMITER._failures[ip1]) == 10
         assert len(AUTH_RATE_LIMITER._failures[ip2]) == 10
 
     def test_04_successful_owner_authentication_clears_history_atomically(self):
-        """
-        Legitimate owner authentication succeeds and atomically resets failure
-        history, allowing subsequent operations without hindrance.
-        """
+        """Legitimate owner login succeeds, creates a session, and atomically resets failure history."""
         client_ip = "198.51.100.70"
         settings = make_mock_settings()
 
-        # Record 7 failures
         for i in range(7):
-            req = make_mock_request(client_ip, f"wrong-{i}")
-            assert is_owner_authorized(req, settings=settings) is False
+            with pytest.raises(HTTPException) as exc_info:
+                authenticate_owner_login(make_mock_request(client_ip), f"wrong-{i}", settings=settings)
+            assert exc_info.value.status_code == 401
 
         assert len(AUTH_RATE_LIMITER._failures[client_ip]) == 7
 
-        # Successful authentication with valid key
-        req_valid = make_mock_request(client_ip, TEST_KEY)
-        assert is_owner_authorized(req_valid, settings=settings) is True
-
-        # Failure history cleared
+        session = authenticate_owner_login(make_mock_request(client_ip), TEST_KEY, settings=settings)
+        assert "cookie_value" in session and "csrf_token" in session
         assert client_ip not in AUTH_RATE_LIMITER._failures
 
     def test_05_locked_out_ip_blocks_even_valid_owner_key(self):
-        """
-        Once an IP is locked out (10 failures), subsequent requests — even with
-        the valid owner key — must be blocked with HTTP 429 until the window expires.
-        """
+        """Once an IP is locked out (10 failures), even a valid owner key receives HTTP 429."""
         client_ip = "198.51.100.80"
         settings = make_mock_settings()
 
         for i in range(10):
-            req = make_mock_request(client_ip, f"wrong-{i}")
-            assert is_owner_authorized(req, settings=settings) is False
+            with pytest.raises(HTTPException) as exc_info:
+                authenticate_owner_login(make_mock_request(client_ip), f"wrong-{i}", settings=settings)
+            assert exc_info.value.status_code == 401
 
-        # Attempt with valid key from locked-out IP
-        req_valid = make_mock_request(client_ip, TEST_KEY)
-        with pytest.raises(HTTPException) as exc_info:
-            is_owner_authorized(req_valid, settings=settings)
-
-        assert exc_info.value.status_code == 429
-        assert "Retry-After" in exc_info.value.headers
+        with pytest.raises(HTTPException) as exc_locked:
+            authenticate_owner_login(make_mock_request(client_ip), TEST_KEY, settings=settings)
+        assert exc_locked.value.status_code == 429
+        assert "Retry-After" in exc_locked.value.headers
 
     def test_06_fastapi_app_client_concurrency(self):
-        """
-        Test end-to-end HTTP request concurrency through FastAPI TestClient.
-        """
+        """End-to-end HTTP login concurrency through FastAPI TestClient POST /api/auth/session."""
         from fastapi.testclient import TestClient
-        from backend.app import app
-        import os
+        from backend.app import create_app
 
+        old_demo = os.environ.get("CUDA_ENGINE_DEMO_MODE")
         old_key = os.environ.get("CUDA_ENGINE_OWNER_KEY")
+        old_secret = os.environ.get("CUDA_ENGINE_SESSION_SECRET")
+        os.environ["CUDA_ENGINE_DEMO_MODE"] = "1"
         os.environ["CUDA_ENGINE_OWNER_KEY"] = TEST_KEY
+        os.environ["CUDA_ENGINE_SESSION_SECRET"] = TEST_SESSION_SECRET
+        reload_settings()
 
         try:
-            client = TestClient(app)
+            client = TestClient(create_app())
             num_requests = 20
             barrier = threading.Barrier(num_requests)
             status_codes = []
@@ -240,9 +209,9 @@ class TestRateLimiterConcurrency:
 
             def send_req(i: int):
                 barrier.wait()
-                resp = client.get(
-                    "/api/health",
-                    headers={"X-Owner-Key": f"concurrent-bad-{i}"},
+                resp = client.post(
+                    "/api/auth/session",
+                    json={"owner_key": f"concurrent-bad-{i}"},
                 )
                 with lock:
                     status_codes.append(resp.status_code)
@@ -253,13 +222,19 @@ class TestRateLimiterConcurrency:
             for t in threads:
                 t.join()
 
-            count_200 = status_codes.count(200)
-            count_429 = status_codes.count(429)
-
-            assert count_200 == 10, f"Expected 10 200s (public demo mode), got {count_200}"
-            assert count_429 == 10, f"Expected 10 429s (rate limited), got {count_429}"
+            assert status_codes.count(401) == 10
+            assert status_codes.count(429) == 10
         finally:
+            if old_demo is None:
+                os.environ.pop("CUDA_ENGINE_DEMO_MODE", None)
+            else:
+                os.environ["CUDA_ENGINE_DEMO_MODE"] = old_demo
             if old_key is None:
                 os.environ.pop("CUDA_ENGINE_OWNER_KEY", None)
             else:
                 os.environ["CUDA_ENGINE_OWNER_KEY"] = old_key
+            if old_secret is None:
+                os.environ.pop("CUDA_ENGINE_SESSION_SECRET", None)
+            else:
+                os.environ["CUDA_ENGINE_SESSION_SECRET"] = old_secret
+            reload_settings()

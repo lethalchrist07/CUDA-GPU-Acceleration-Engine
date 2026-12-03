@@ -3,7 +3,7 @@
 The NEXORA CUDA GPU Acceleration Engine incorporates, links against, depends upon, or was built using third-party open-source software libraries. This document provides attribution notices, copyright statements, license designations, and governing terms required by the respective licensors for **NEXORA v1.0.0 (Release Candidate 4)**.
 
 > [!NOTE]
-> **Distribution Scope Clarification:** The NEXORA official source distribution archive (`cuda-acceleration-engine-v1.0.0-rc4-source.zip`) contains first-party authored engine and backend source code, accompanied by pre-compiled static frontend web UI distribution assets (`frontend/dist/`). Python backend dependencies (such as PyTorch, NumPy, FastAPI, Uvicorn) and system GPU runtimes (NVIDIA CUDA Toolkit, cuBLAS, cuDNN) are **not bundled** and are installed out-of-band by end-users via package managers (PyPI) and system installers. In contrast, frontend web UI runtime dependencies (including React, ReactDOM, Lucide-React, Recharts, and transitive support modules) are compiled and statically packaged within `frontend/dist/assets/index-BhQcNE8G.js` (856,464 bytes).
+> **Distribution Scope Clarification:** The NEXORA official source distribution archive (`cuda-acceleration-engine-v1.0.0-rc4-source.zip`) contains first-party authored engine and backend source code, accompanied by pre-compiled static frontend web UI distribution assets (`frontend/dist/`). Python backend dependencies (such as PyTorch, NumPy, FastAPI, Uvicorn) and system GPU runtimes (NVIDIA CUDA Toolkit, cuBLAS, cuDNN) are **not bundled** and are installed out-of-band by end-users via package managers (PyPI) and system installers. In contrast, frontend web UI runtime dependencies (including React, ReactDOM, Lucide-React, Recharts, and transitive support modules) are compiled and statically packaged within `frontend/dist/assets/index-CLqoa2Pr.js` (864,951 bytes).
 >
 > **Release Archive Lineage Distinction:** The certified RC4 release candidate archive (`cuda-acceleration-engine-v1.0.0-rc4-source.zip`, SHA-256 `DBDD670654F15955FEF46F9CEF9EB5E8E5CDCDD7E2ECB407C566C28EDECB5AF0`) was cryptographically frozen during pre-remediation checkpointing and preserves the pre-remediation artifact state. This remediated document (`THIRD_PARTY_LICENSES.md`) represents the active, verified licensing specification prepared to accompany all future official production release distribution packages (e.g. v1.0.0 Final GA or subsequent release archives).
 
@@ -95,7 +95,7 @@ NVIDIA, CUDA, and GeForce RTX are trademarks or registered trademarks of NVIDIA 
 
 ### 2.2 Frontend Web App Production Environment (46 Packages)
 
-This inventory comprehensively accounts for all **46 production packages** (6 direct, 40 transitive) resolved in `frontend/package-lock.json`. These packages constitute the runtime dependency graph compiled and statically bundled into `frontend/dist/assets/index-BhQcNE8G.js`.
+This inventory comprehensively accounts for all **46 production packages** (6 direct, 40 transitive) resolved in `frontend/package-lock.json`. These packages constitute the runtime dependency graph compiled and statically bundled into `frontend/dist/assets/index-CLqoa2Pr.js`.
 
 | Index | Package Name | Exact Version | Scope | SPDX License | Copyright Holder / Author | Upstream Notice Obligation |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -243,13 +243,13 @@ The following **9 direct development packages** and **172 transitive tooling pac
 - **Packages:** `react` (v18.3.1), `react-dom` (v18.3.1), `scheduler` (v0.23.2)
 - **License:** MIT License
 - **Copyright:** Copyright (c) Meta Platforms, Inc. and its affiliates.
-- **Distribution Note:** React and React-DOM are compiled and statically linked into `frontend/dist/assets/index-BhQcNE8G.js`. The production minifier retained 5 header comment blocks; this document provides the complete verbatim MIT license text.
+- **Distribution Note:** React and React-DOM are compiled and statically linked into `frontend/dist/assets/index-CLqoa2Pr.js`. The production minifier retained 5 header comment blocks; this document provides the complete verbatim MIT license text.
 
 ### 3.9 Lucide React (Bundled Web UI)
 - **Package:** `lucide-react` (v0.475.0)
 - **License:** ISC License
 - **Copyright:** Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
-- **Distribution Note:** 56 distinct icon components are bundled into `frontend/dist/assets/index-BhQcNE8G.js`. Each bundled icon includes a 1-line ISC notice header in the bundle; the full ISC license text is provided in Section 4.7.
+- **Distribution Note:** 56 distinct icon components are bundled into `frontend/dist/assets/index-CLqoa2Pr.js`. Each bundled icon includes a 1-line ISC notice header in the bundle; the full ISC license text is provided in Section 4.7.
 
 ### 3.10 Recharts & Transitive D3 Visualization Subcomponents
 - **Core Charting Engine:** `recharts` (v2.15.4, MIT, Copyright (c) 2015-present recharts).
@@ -272,7 +272,7 @@ The following **9 direct development packages** and **172 transitive tooling pac
   - `react-smooth` (v4.0.4, MIT, Copyright (c) 2016 recharts)
   - `react-transition-group` (v4.4.5, BSD-3-Clause, Copyright (c) 2018, React Community)
   - `victory-vendor` (v36.9.2, MIT AND ISC, Copyright Formidable Labs, Inc.)
-- **Notice Retention Legal Analysis:** Minification of the frontend bundle stripped comment blocks that lacked explicit `@license` tags. Consequently, in-bundle notices for Recharts, D3 modules, and Lodash are absent from `index-BhQcNE8G.js`. This document serves as the formal legal vehicle satisfying upstream notice retention and attribution obligations for all compiled web UI subcomponents.
+- **Notice Retention Legal Analysis:** Minification of the frontend bundle stripped comment blocks that lacked explicit `@license` tags. Consequently, in-bundle notices for Recharts, D3 modules, and Lodash are absent from `index-CLqoa2Pr.js`. This document serves as the formal legal vehicle satisfying upstream notice retention and attribution obligations for all compiled web UI subcomponents.
 
 ### 3.11 Frontend Development Tooling & Compilers
 - **TypeScript (v5.9.3):** Apache License 2.0. Copyright (c) Microsoft Corporation.

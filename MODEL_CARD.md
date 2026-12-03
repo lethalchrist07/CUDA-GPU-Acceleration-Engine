@@ -26,14 +26,14 @@ This Model Card provides standardized documentation for the two autoregressive t
 | **Context Length ($T$)** | 256 tokens | 128 tokens |
 | **Weight Tying** | Enabled ($W_{\text{embed}} = W_{\text{head}}^T$) | Enabled ($W_{\text{embed}} = W_{\text{head}}^T$) |
 | **Training Steps** | **Step 12,000** (Best Checkpoint) / **12,208** (Final Step) | **15 optimizer steps** (Smoke verification) |
-| **Cumulative Tokens** | **49,149,952 tokens** (Best) / **50,001,920 tokens** (Final)* | **7,936 tokens** |
-| **Validation Loss** | **1.9383** (Best at Step 12,000) / **1.9406** (Final Step 12,208) | **5.6888** |
+| **Cumulative Tokens** | **49,149,952 tokens** (Best) / **50,001,920 tokens** (Final)* | **11,520 tokens** (15 steps; Step 10 checkpoint: **7,936** total / **7,680** budget) |
+| **Loss Metrics** | **1.9383** Val (Best @ Step 12,000) / **1.9406** Val (Final Step 12,208) | **5.6888** Val (Step 10) / **5.3174** Train (Step 15 Final) |
 | **Validation Perplexity** | **6.95** (Best at Step 12,000) / **6.96** (Final Step 12,208) | **295.53** |
 | **Checkpoint File** | `checkpoints/transformer/pretraining_50m_campaign/best_model.pt` | `checkpoints/transformer/flagship_100m_pilot/best_model.pt` |
 | **Checkpoint Size** | 1,042,091,280 bytes (993.82 MB) | 1,026,758,674 bytes (979.19 MB) |
 | **SHA-256 Checksum** | `ABCD0FE7B305CD1CEF7809359CA7128F0AC94BED592A188F8432329CA1406AAC` | `F8B0B9F9D4FB2E9CE482AEA9C619E2C588404CAA7E5691606E9340F381932F9F` |
 
-*\*Note: Early release manifest documentation reported 50,004,608 tokens. See Section 4.3 for disclosure of the 2,688-token unresolved documentation estimate.*
+*\*Note: Early release manifest drafts previously reported 50,004,608 tokens; this 2,688-token documentation estimate has been reconciled to the empirical values above in `MODEL_MANIFEST.json` (see Section 4.3).*
 
 ---
 
@@ -50,7 +50,7 @@ This Model Card provides standardized documentation for the two autoregressive t
 `NEXORA GPT-100M Pilot` is an exploratory architecture checkpoint created exclusively to validate training stability, memory bounds, and gradient flow on physical RTX 3050 hardware for larger parameter configurations prior to extended pretraining campaigns.
 - **Pilot Configuration:** Uses an active vocabulary of 512 tokens and context length of 128 tokens, yielding 85,940,736 parameters.
 - **Target Flagship Preset:** Designed to scale to 92,133,888 parameters with an expanded 8,192 token vocabulary and 1,024 context window.
-- **Status Disclosure:** This checkpoint has been trained for only **15 optimizer steps** (~7,936 tokens). Its validation loss is **5.6888** and perplexity is **295.53**. **It does NOT produce coherent natural language text.** It is preserved solely as a technical artifact demonstrating architectural initialization and forward/backward computational viability.
+- **Status Disclosure:** This checkpoint has been trained for only **15 optimizer steps** (**11,520** cumulative tokens across 15 steps; Step 10 `best_model.pt` snapshot recorded **7,936** `total_tokens` including evaluation alignment chunks, vs. **7,680** step budget). Its Step 10 validation loss is **5.6888** (perplexity **295.53**) and Step 15 final training loss is **5.3174**. **It does NOT produce coherent natural language text.** It is preserved solely as a technical artifact demonstrating architectural initialization and forward/backward computational viability.
 - **Distribution Classification:** Strictly designated as **Internal Engineering Material**. This checkpoint is permanently withheld from public distribution, release asset attachments, and external model hubs. It is retained strictly on private development infrastructure to preserve architectural validation and backward autograd stability records.
 
 ---
@@ -118,7 +118,7 @@ Preliminary audit notes previously reported an arithmetic sum of $29 + 5 + 4 + 1
 The pretraining records establish two distinct serialized model checkpoints, as well as an unresolved discrepancy in the release manifest:
 1. **Best Checkpoint (`best_model.pt`):** Captured at **Step 12,000** with **49,149,952 cumulative tokens**, achieving the global minimum validation loss of **1.9383** (Perplexity: **6.95**).
 2. **Final Training Checkpoint (`final_model.pt`):** Concluded at **Step 12,208** with **50,001,920 cumulative tokens** ($49,149,952 + [208 \text{ steps} \times 4096 \text{ tokens/step}]$) and validation loss of **1.9406** (Perplexity: **6.96**).
-3. **Unresolved Manifest Discrepancy Disclosure:** `MODEL_MANIFEST.json` and early Milestone 9 summary reports record a cumulative token count of **50,004,608 tokens**. The resulting difference of **2,688 tokens** ($50,004,608 - 50,001,920$) represents an **unresolved documentation estimate** introduced during preliminary release reporting; no physical training batch produced this remainder. The true physical checkpoint token counts are strictly **49,149,952** (`best_model.pt`) and **50,001,920** (`final_model.pt`).
+3. **Historical Manifest Estimate Reconciliation:** Early `MODEL_MANIFEST.json` and Milestone 9 summary drafts previously recorded a cumulative token count of **50,004,608 tokens**. The resulting difference of **2,688 tokens** ($50,004,608 - 50,001,920$) was a documentation estimate introduced during preliminary release reporting; no physical training batch produced this remainder. The true physical checkpoint token counts—**49,149,952** (`best_model.pt`) and **50,001,920** (`final_model.pt`)—are now reflected consistently in `MODEL_MANIFEST.json`, `README.md`, and `NEXORA_v1.0.0_RELEASE_NOTES.md`.
 
 ---
 
@@ -137,7 +137,7 @@ The pretraining records establish two distinct serialized model checkpoints, as 
 - **Autoregressive Generation Throughput:** **54.1 – 56.6 tokens/second** (Warm state, batch size 1).
 - **Per-Token Generation Latency:** **17.68 – 18.49 milliseconds**.
 - **Cold-Start Latency (First Token):** ~5,123 ms (includes PyTorch CUDA context binding and kernel autotuning).
-- **Peak Inference VRAM Footprint:** **343.64 MB** (< 6% of total device VRAM).
+- **Peak Inference VRAM Footprint:** **343.64 MB** (< 6% of total device VRAM; separate baseline/cleanup measurement: **344.82 MB**).
 
 ### 5.3 Host CPU Fallback Inference Performance
 - **Device Target:** Intel Core i5-13450HX (Host CPU execution via `device: "cpu"`).
@@ -227,7 +227,7 @@ To ensure bit-for-bit authenticity and detect corruption prior to loading weight
   THIRD-PARTY IP IN WEIGHTS:         0% (Trained from scratch; zero teacher model distillation)
   LICENSE SELECTION:                 CC-BY-4.0 (Approved by Project Owner)
   INTENDED DISTRIBUTION:             Public (External Model Hubs / Release Assets)
-  FINAL RELEASE AUTHORIZATION:       >>> PENDING EXPLICIT OWNER RELEASE AUTHORIZATION <<<
+  FINAL RELEASE AUTHORIZATION:       AUTHORIZED BY PROJECT OWNER (November 24, 2026)
 ====================================================================================================
 ```
 

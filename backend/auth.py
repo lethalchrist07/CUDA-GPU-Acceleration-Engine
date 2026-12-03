@@ -7,13 +7,17 @@ client IP resolution. Fail-safe closed if owner key is not configured.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import math
+import re
 import secrets
 import threading
 import time
 from collections import deque
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, status
 from starlette.requests import Request
@@ -194,7 +198,7 @@ def get_trusted_client_ip(request: Request) -> str:
 
 
 def get_owner_token_from_request(request: Request) -> Optional[str]:
-    """Extract owner key/token from X-Owner-Key or Authorization: Bearer headers."""
+    """Extract owner key/token from X-Owner-Key or Authorization: Bearer headers (login only)."""
     # 1. Custom header
     x_key = request.headers.get("x-owner-key")
     if x_key and x_key.strip():
@@ -213,39 +217,399 @@ def get_owner_token_from_request(request: Request) -> Optional[str]:
     return None
 
 
+class OwnerSessionManager:
+    """
+    Thread-safe, server-managed cryptographic session store for Owner Mode.
+    Issues HMAC-SHA256 signed tokens (<jti>.<exp>.<sig>) bound to an in-memory
+    active session registry with per-session CSRF tokens and explicit revocation.
+    Fails closed if CUDA_ENGINE_SESSION_SECRET is not configured.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sessions: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _sign(payload: str, secret: str) -> str:
+        return hmac.new(
+            secret.encode("utf-8"),
+            payload.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def create_session(self, session_secret: str, ttl_seconds: int = 28800) -> Dict[str, Any]:
+        """Create a new signed session token and server-side CSRF token."""
+        secret = (session_secret or "").strip()
+        if not secret:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Owner session signing is not configured on the server.",
+            )
+
+        now = int(time.time())
+        ttl = max(60, int(ttl_seconds))
+        exp = now + ttl
+        jti = secrets.token_urlsafe(24)
+        csrf_token = secrets.token_urlsafe(24)
+
+        payload = f"{jti}.{exp}"
+        sig = self._sign(payload, secret)
+        cookie_value = f"{payload}.{sig}"
+
+        with self._lock:
+            self._prune_expired_locked(now)
+            self._sessions[jti] = {
+                "exp": exp,
+                "csrf": csrf_token,
+                "created_at": now,
+            }
+
+        return {
+            "cookie_value": cookie_value,
+            "jti": jti,
+            "exp": exp,
+            "ttl": ttl,
+            "csrf_token": csrf_token,
+        }
+
+    def verify_session(self, cookie_value: Optional[str], session_secret: str) -> Optional[Dict[str, Any]]:
+        """Verify signature, expiration, and server-side active registry. Returns session dict or None."""
+        secret = (session_secret or "").strip()
+        if not secret or not cookie_value or not isinstance(cookie_value, str):
+            return None
+
+        parts = cookie_value.strip().split(".")
+        if len(parts) != 3:
+            return None
+
+        jti, exp_str, provided_sig = parts
+        if not jti or not exp_str or not provided_sig:
+            return None
+
+        try:
+            exp = int(exp_str)
+        except ValueError:
+            return None
+
+        payload = f"{jti}.{exp_str}"
+        expected_sig = self._sign(payload, secret)
+        if not hmac.compare_digest(provided_sig.encode("utf-8"), expected_sig.encode("utf-8")):
+            return None
+
+        now = time.time()
+        if exp <= now:
+            with self._lock:
+                self._sessions.pop(jti, None)
+            return None
+
+        with self._lock:
+            self._prune_expired_locked(int(now))
+            record = self._sessions.get(jti)
+            if not record or record["exp"] <= now:
+                self._sessions.pop(jti, None)
+                return None
+            return {"jti": jti, "exp": record["exp"], "csrf": record["csrf"]}
+
+    def revoke_session(self, cookie_value: Optional[str], session_secret: str) -> None:
+        """Invalidate a session server-side by removing its jti from active registry."""
+        if not cookie_value or not isinstance(cookie_value, str):
+            return
+        parts = cookie_value.strip().split(".")
+        if len(parts) != 3:
+            return
+        jti, exp_str, provided_sig = parts
+        secret = (session_secret or "").strip()
+        if secret and jti and exp_str and provided_sig:
+            expected_sig = self._sign(f"{jti}.{exp_str}", secret)
+            if not hmac.compare_digest(provided_sig.encode("utf-8"), expected_sig.encode("utf-8")):
+                return
+        with self._lock:
+            self._sessions.pop(jti, None)
+
+    def _prune_expired_locked(self, now: int) -> None:
+        expired = [k for k, v in self._sessions.items() if v["exp"] <= now]
+        for k in expired:
+            del self._sessions[k]
+
+    def reset(self) -> None:
+        """Clear all active sessions (used in tests)."""
+        with self._lock:
+            self._sessions.clear()
+
+
+OWNER_SESSION_MANAGER = OwnerSessionManager()
+
+
+def is_trusted_proxy(request: Request, settings: Optional[Any] = None) -> bool:
+    """Return True only when the direct TCP peer is an explicitly configured trusted proxy or loopback."""
+    if settings is None:
+        settings = get_settings()
+    direct_ip = (request.client.host if request.client else "") or ""
+    direct_norm = direct_ip.strip().lower()
+    if not direct_norm:
+        return False
+
+    trusted_proxies = getattr(settings, "trusted_proxies", ["127.0.0.1", "::1", "localhost", "testclient"]) or []
+    if direct_norm in [p.strip().lower() for p in trusted_proxies]:
+        return True
+
+    try:
+        return ipaddress.ip_address(direct_norm).is_loopback
+    except ValueError:
+        return False
+
+
+def is_https_request(request: Request, settings: Optional[Any] = None) -> bool:
+    """
+    Determine whether the request arrived over HTTPS.
+    Only honors X-Forwarded-Proto when the direct peer is a trusted reverse proxy.
+    """
+    if request.url.scheme == "https":
+        return True
+    if not is_trusted_proxy(request, settings=settings):
+        return False
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return forwarded_proto == "https"
+
+
+def is_trusted_host(host_header: str, settings: Optional[Any] = None) -> bool:
+    """
+    Validate incoming Host header against explicitly trusted hostnames and configured
+    public-demo origins/patterns. Rejects malformed or untrusted Host values.
+    """
+    if settings is None:
+        settings = get_settings()
+    raw = (host_header or "").strip()
+    if not raw or any(ch.isspace() for ch in raw) or "@" in raw or "/" in raw or "\\" in raw:
+        return False
+
+    parsed = urlparse(f"http://{raw}")
+    if parsed.netloc.lower() != raw.lower() or not parsed.hostname:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+
+    hostname = parsed.hostname.lower()
+    trusted_hosts = getattr(settings, "trusted_hosts", ["127.0.0.1", "localhost", "testserver"]) or []
+    if hostname in [h.strip().lower() for h in trusted_hosts]:
+        return True
+
+    # Allow explicitly configured CORS origins (e.g. public-demo hosts)
+    allowed_origins = getattr(settings, "cors_origins", []) or []
+    for origin in allowed_origins:
+        o_parsed = urlparse(origin.strip().rstrip("/"))
+        if o_parsed.netloc and o_parsed.netloc.lower() == raw.lower():
+            return True
+        if o_parsed.hostname and o_parsed.hostname.lower() == hostname:
+            return True
+
+    # Allow explicitly configured CORS origin regex (e.g. *.trycloudflare.com)
+    regex = getattr(settings, "cors_origin_regex", "")
+    if regex:
+        try:
+            if re.match(regex, f"https://{raw}") or re.match(regex, f"https://{hostname}"):
+                return True
+        except re.error:
+            pass
+
+    return False
+
+
+def _is_origin_trusted(origin_val: str, request_host: str, settings: Any) -> bool:
+    """Check if an Origin or Referer origin matches a verified trusted host or configured CORS origins."""
+    origin_norm = origin_val.strip().rstrip("/")
+    if not origin_norm:
+        return False
+
+    parsed = urlparse(origin_norm)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+
+    # 1. Exact same-host origin ONLY when request_host itself is a verified trusted host
+    if request_host and is_trusted_host(request_host, settings) and parsed.netloc.lower() == request_host.lower():
+        return True
+
+    # 2. Explicitly configured CORS origins
+    allowed_origins = getattr(settings, "cors_origins", []) or []
+    if any(origin_norm.lower() == o.strip().rstrip("/").lower() for o in allowed_origins):
+        return True
+
+    # 3. Configured CORS origin regex
+    regex = getattr(settings, "cors_origin_regex", "")
+    if regex:
+        try:
+            if re.match(regex, origin_norm):
+                return True
+        except re.error:
+            pass
+
+    return False
+
+
+def validate_trusted_origin(request: Request, settings: Optional[Any] = None) -> None:
+    """
+    Validate Host header and Origin (or Referer fallback) on state-changing requests
+    to defend against Host-header manipulation and CSRF.
+    """
+    if settings is None:
+        settings = get_settings()
+
+    host_header = (request.headers.get("host") or "").strip()
+    if host_header and not is_trusted_host(host_header, settings=settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Untrusted Host header (CSRF protection).",
+        )
+
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        if not _is_origin_trusted(origin, host_header, settings):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Untrusted request origin (CSRF protection).",
+            )
+        return
+
+    referer = (request.headers.get("referer") or "").strip()
+    if referer:
+        ref_parsed = urlparse(referer)
+        ref_origin = f"{ref_parsed.scheme}://{ref_parsed.netloc}" if ref_parsed.scheme and ref_parsed.netloc else ""
+        if not ref_origin or not _is_origin_trusted(ref_origin, host_header, settings):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Untrusted request referer (CSRF protection).",
+            )
+
+
+def validate_csrf_for_request(
+    request: Request,
+    session_data: Dict[str, Any],
+    settings: Optional[Any] = None,
+) -> None:
+    """
+    Enforce both Origin validation and per-session X-CSRF-Token header on
+    cookie-authenticated state-changing requests (POST, PUT, PATCH, DELETE).
+    """
+    method = (request.method or "GET").upper()
+    if method in ("GET", "HEAD", "OPTIONS"):
+        return
+
+    validate_trusted_origin(request, settings=settings)
+
+    provided_csrf = (request.headers.get("x-csrf-token") or "").strip()
+    expected_csrf = session_data.get("csrf", "")
+    if not provided_csrf or not expected_csrf:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing CSRF token for authenticated state-changing request.",
+        )
+
+    if not secrets.compare_digest(provided_csrf.encode("utf-8"), expected_csrf.encode("utf-8")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid CSRF token.",
+        )
+
+
+def authenticate_owner_login(
+    request: Request,
+    provided_key: Optional[str],
+    settings: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Validate owner login credentials against CUDA_ENGINE_OWNER_KEY using
+    constant-time comparison and AUTH_RATE_LIMITER (10 failures / 300s / IP).
+    Issues a new server-managed session on success; raises 401/429/503 on failure.
+    """
+    if settings is None:
+        settings = get_settings()
+
+    validate_trusted_origin(request, settings=settings)
+
+    client_ip = get_trusted_client_ip(request)
+    configured_key = (getattr(settings, "owner_key", None) or "").strip()
+    session_secret = (getattr(settings, "session_secret", None) or "").strip()
+    candidate = (provided_key or "").strip()
+
+    if not configured_key or not session_secret:
+        AUTH_RATE_LIMITER.check_and_record_failure(client_ip)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Owner authentication is not configured on the server.",
+        )
+
+    is_valid = bool(candidate) and secrets.compare_digest(
+        candidate.encode("utf-8"),
+        configured_key.encode("utf-8"),
+    )
+
+    if not AUTH_RATE_LIMITER.process_attempt(client_ip, is_valid):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid owner credentials.",
+        )
+
+    ttl = getattr(settings, "session_ttl_seconds", 28800)
+    return OWNER_SESSION_MANAGER.create_session(session_secret=session_secret, ttl_seconds=ttl)
+
+
+def get_verified_owner_session(
+    request: Request,
+    settings: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Verify the HttpOnly owner session cookie on the request, caching per-request on ASGI scope."""
+    if settings is None:
+        settings = get_settings()
+
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and "_nexora_owner_session" in scope:
+        return scope["_nexora_owner_session"]
+
+    cookie_name = getattr(settings, "session_cookie_name", "nexora_owner_session")
+    session_secret = (getattr(settings, "session_secret", None) or "").strip()
+    cookie_val = request.cookies.get(cookie_name) if hasattr(request, "cookies") else None
+
+    session_data = OWNER_SESSION_MANAGER.verify_session(cookie_val, session_secret)
+    if isinstance(scope, dict):
+        scope["_nexora_owner_session"] = session_data
+    return session_data
+
+
+def verify_session_from_scope(scope: Dict[str, Any], settings: Optional[Any] = None) -> bool:
+    """
+    Verify owner session cookie directly from ASGI scope for RequestSizeLimitMiddleware.
+    Never inspects raw X-Owner-Key or Authorization headers.
+    """
+    req = Request(scope)
+    session_data = get_verified_owner_session(req, settings=settings)
+    if not session_data:
+        return False
+    validate_csrf_for_request(req, session_data, settings=settings)
+    return True
+
+
 def is_owner_authorized(
     request: Request,
     settings: Optional[Any] = None,
     enforce_rate_limit: bool = True,
+    enforce_csrf: bool = True,
 ) -> bool:
     """
-    Check if the incoming request is authorized as project owner.
-    - Validates client IP against failed authentication rate limiter.
-    - Fails safe (returns False) if CUDA_ENGINE_OWNER_KEY is not configured or empty.
-    - Uses secrets.compare_digest for constant-time comparison to prevent timing attacks.
-    - Records failed authentication attempts and enforces HTTP 429 after 10 failures / 300s.
+    Check if the incoming request holds a valid, non-expired server-managed Owner Session.
+    - Never accepts raw X-Owner-Key / Bearer headers on general API routes.
+    - Fails closed if session secret or session cookie is missing/invalid/expired/revoked.
+    - Enforces Origin + X-CSRF-Token validation on state-changing requests.
     """
     if settings is None:
         settings = get_settings()
-    configured_key = (getattr(settings, "owner_key", None) or "").strip()
 
-    provided_token = get_owner_token_from_request(request)
-    if not provided_token:
-        # Anonymous public request; not an attempted owner authentication
+    session_data = get_verified_owner_session(request, settings=settings)
+    if not session_data:
         return False
 
-    client_ip = get_trusted_client_ip(request)
+    if enforce_csrf:
+        validate_csrf_for_request(request, session_data, settings=settings)
 
-    if not configured_key:
-        if enforce_rate_limit:
-            AUTH_RATE_LIMITER.check_and_record_failure(client_ip)
-        return False
-
-    is_valid = secrets.compare_digest(
-        provided_token.encode("utf-8"),
-        configured_key.encode("utf-8"),
-    )
-
-    if enforce_rate_limit:
-        return AUTH_RATE_LIMITER.process_attempt(client_ip, is_valid)
-    return is_valid
+    return True

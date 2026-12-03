@@ -29,7 +29,9 @@
         "weight_tying": true
       },
       "training_metrics": {
-        "total_tokens": 50004608,
+        "total_tokens": 50001920,
+        "best_checkpoint_tokens": 49149952,
+        "best_validation_step": 12000,
         "optimizer_steps": 12208,
         "validation_loss": 1.9383,
         "validation_perplexity": 6.95,
@@ -38,7 +40,9 @@
       "inference_benchmarks": {
         "tokens_per_second": "54.1 - 56.6",
         "latency_ms_per_token": "17.68 - 18.49",
-        "vram_footprint_mb": 344.8
+        "vram_footprint_mb": 344.8,
+        "vram_peak_inference_mb": 343.64,
+        "vram_measurement_note": "343.64 MB physical GPU inference peak; 344.82 MB baseline/cleanup measurement"
       }
     },
     {
@@ -65,9 +69,13 @@
         "weight_tying": true
       },
       "training_metrics": {
-        "total_tokens": 7680,
+        "total_tokens": 11520,
+        "step10_budget_tokens": 7680,
+        "step10_checkpoint_tokens": 7936,
         "optimizer_steps": 15,
         "step_loss": 5.3174,
+        "step10_validation_loss": 5.6888,
+        "step10_validation_perplexity": 295.53,
         "is_partially_trained": true
       },
       "inference_benchmarks": {

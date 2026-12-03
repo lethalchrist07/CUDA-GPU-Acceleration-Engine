@@ -26,6 +26,15 @@ if exist "%PROJECT_ROOT%.venv\Scripts\python.exe" (
 
 echo [*] Using Python: %PYTHON_EXE%
 echo [*] Public Demo Security Mode: ACTIVE (CUDA_ENGINE_DEMO_MODE=1)
+if defined CUDA_ENGINE_OWNER_KEY (
+    if defined CUDA_ENGINE_SESSION_SECRET (
+        echo [*] Owner Mode: CONFIGURED ^(HttpOnly Session + CSRF Active^)
+    ) else (
+        echo [!] Owner Mode: DISABLED ^(CUDA_ENGINE_SESSION_SECRET not set; failing closed^)
+    )
+) else (
+    echo [*] Owner Mode: DISABLED ^(Public Demo Read-Only Sandbox^)
+)
 
 "%PYTHON_EXE%" -c "import torch; print('[+] PyTorch:', torch.__version__, '| CUDA Available:', torch.cuda.is_available())"
 if errorlevel 1 (

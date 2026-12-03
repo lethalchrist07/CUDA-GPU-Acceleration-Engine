@@ -3,6 +3,7 @@
  * Connects frontend directly to FastAPI /api/training endpoints
  */
 
+import { getCsrfToken } from './api';
 import {
   TrainingModelsResponse,
   TrainingJobCreateRequest,
@@ -43,13 +44,11 @@ async function request<T>(
 ): Promise<T> {
   const url = `${getTrainingApiBase()}${endpoint}`;
   const method = (options?.method || 'GET').toUpperCase();
-  const ownerKey = typeof window !== 'undefined'
-    ? sessionStorage.getItem('nexora_owner_key')
-    : null;
+  const csrfToken = getCsrfToken();
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'ngrok-skip-browser-warning': 'true',
-    ...(ownerKey ? { 'X-Owner-Key': ownerKey } : {}),
+    ...(method !== 'GET' && method !== 'HEAD' && csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
     ...(options?.headers as Record<string, string> || {}),
   };
   // Only inject Content-Type: application/json for methods with a request body

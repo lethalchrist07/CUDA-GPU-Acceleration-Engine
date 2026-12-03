@@ -18,7 +18,7 @@ This document specifies the exact, cryptographically verified asset manifest for
 
 To maintain strict compliance with release governance, the certified `v1.0.0-rc4` source distribution archive is preserved **completely unmodified** (byte size: `1,558,575 bytes`, SHA-256: `DBDD670654F15955FEF46F9CEF9EB5E8E5CDCDD7E2ECB407C566C28EDECB5AF0`). Release Candidate 4 embeds canonical root `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES.md` documents, along with pre-built production frontend assets (`frontend/dist/`), ensuring autonomous single-server deployment out of the box. Historical candidates (RC1, RC2, RC3) remain preserved in `dist/`.
 
-Furthermore, in strict adherence to model redistribution compliance, model weights are governed under a dual-regime licensing structure: the production foundation model (**NEXORA GPT-86.8M**) has been assigned **Creative Commons Attribution 4.0 International (CC-BY-4.0)** for intended public distribution (final public release authorization remains pending owner approval), while the exploratory prototype (**NEXORA GPT-100M Pilot**) is classified strictly as internal engineering material and permanently withheld from public release.
+Furthermore, in strict adherence to model redistribution compliance, model weights are governed under a dual-regime licensing structure: the production foundation model (**NEXORA GPT-86.8M**) has been assigned **Creative Commons Attribution 4.0 International (CC-BY-4.0)** and authorized for public distribution by the Project Owner on November 24, 2026, while the exploratory prototype (**NEXORA GPT-100M Pilot**) is classified strictly as internal engineering material and permanently withheld from public release.
 
 ---
 

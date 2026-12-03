@@ -65,6 +65,37 @@ class EngineSettings:
     owner_key: str = field(
         default_factory=lambda: os.getenv("CUDA_ENGINE_OWNER_KEY", "").strip()
     )
+    session_secret: str = field(
+        default_factory=lambda: os.getenv("CUDA_ENGINE_SESSION_SECRET", "").strip()
+    )
+    session_ttl_seconds: int = field(
+        default_factory=lambda: int(os.getenv("CUDA_ENGINE_SESSION_TTL_SECONDS", "28800"))
+    )
+    session_cookie_name: str = "nexora_owner_session"
+    session_cookie_samesite: str = field(
+        default_factory=lambda: os.getenv("CUDA_ENGINE_SESSION_SAMESITE", "lax").strip().lower()
+    )
+    session_cookie_secure: Optional[bool] = field(
+        default_factory=lambda: (
+            os.getenv("CUDA_ENGINE_SESSION_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
+            if os.getenv("CUDA_ENGINE_SESSION_COOKIE_SECURE", "").strip()
+            else None
+        )
+    )
+    trusted_hosts: List[str] = field(
+        default_factory=lambda: [
+            h.strip().lower()
+            for h in os.getenv("CUDA_ENGINE_TRUSTED_HOSTS", "127.0.0.1,localhost,testserver").split(",")
+            if h.strip()
+        ]
+    )
+    trusted_proxies: List[str] = field(
+        default_factory=lambda: [
+            p.strip().lower()
+            for p in os.getenv("CUDA_ENGINE_TRUSTED_PROXIES", "127.0.0.1,::1,localhost,testclient").split(",")
+            if p.strip()
+        ]
+    )
     demo_max_request_bytes: int = 32768
     demo_min_vram_reserve_mb: float = 1024.0
     demo_max_temperature_c: float = 75.0

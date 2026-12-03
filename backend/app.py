@@ -12,7 +12,17 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.auth import is_owner_authorized
+from backend.auth import (
+    OWNER_SESSION_MANAGER,
+    authenticate_owner_login,
+    get_owner_token_from_request,
+    get_verified_owner_session,
+    is_https_request,
+    is_owner_authorized,
+    validate_csrf_for_request,
+    validate_trusted_origin,
+    verify_session_from_scope,
+)
 from backend.config import get_settings, setup_logging, log_hardware_diagnostic_banner
 from backend.data import (
     ArtifactStore,
@@ -91,43 +101,50 @@ class RequestSizeLimitMiddleware:
         if scope["type"] == "http":
             settings = get_settings()
             if settings.demo_mode:
-                headers = dict(scope.get("headers", []))
-                # Check owner authorization at ASGI layer
-                is_owner = False
-                if settings.owner_key:
-                    x_key = headers.get(b"x-owner-key", b"").decode("latin1").strip()
-                    auth_hdr = headers.get(b"authorization", b"").decode("latin1").strip()
-                    token = x_key
-                    if not token and auth_hdr:
-                        if auth_hdr.lower().startswith("bearer "):
-                            token = auth_hdr[7:].strip()
-                        else:
-                            token = auth_hdr
-                    if token and secrets.compare_digest(token.encode("utf-8"), settings.owner_key.encode("utf-8")):
-                        is_owner = True
-
-                effective_max = self.owner_max_bytes if is_owner else self.max_bytes
                 method = scope.get("method", "").upper()
                 if method in ("POST", "PUT", "PATCH"):
+                    headers = dict(scope.get("headers", []))
                     cl_header = headers.get(b"content-length")
                     if cl_header:
                         try:
                             cl_val = int(cl_header.decode("latin1"))
-                            if cl_val > effective_max:
+                            if cl_val > self.owner_max_bytes:
                                 response = JSONResponse(
                                     status_code=413,
                                     content={
                                         "status": "error",
                                         "error_type": "PAYLOAD_TOO_LARGE",
-                                        "detail": f"Request payload exceeds maximum allowed size of {effective_max} bytes in public demo mode.",
+                                        "detail": f"Request payload exceeds maximum allowed size of {self.owner_max_bytes} bytes in public demo mode.",
                                     },
                                 )
                                 await response(scope, receive, send)
                                 return
+                            if cl_val > self.max_bytes:
+                                try:
+                                    is_owner = verify_session_from_scope(scope, settings=settings)
+                                except HTTPException as exc:
+                                    response = JSONResponse(
+                                        status_code=exc.status_code,
+                                        content={"detail": exc.detail},
+                                        headers=exc.headers or {},
+                                    )
+                                    await response(scope, receive, send)
+                                    return
+                                if not is_owner:
+                                    response = JSONResponse(
+                                        status_code=413,
+                                        content={
+                                            "status": "error",
+                                            "error_type": "PAYLOAD_TOO_LARGE",
+                                            "detail": f"Request payload exceeds maximum allowed size of {self.max_bytes} bytes in public demo mode.",
+                                        },
+                                    )
+                                    await response(scope, receive, send)
+                                    return
                         except ValueError:
                             pass
 
-                    # Guard against chunked streams exceeding limit
+                    # Guard against chunked streams or mismatched Content-Length exceeding limit
                     total_bytes = 0
 
                     async def bounded_receive():
@@ -136,23 +153,40 @@ class RequestSizeLimitMiddleware:
                         if message["type"] == "http.request":
                             body = message.get("body", b"")
                             total_bytes += len(body)
-                            if total_bytes > effective_max:
+                            if total_bytes > self.owner_max_bytes:
                                 class StreamPayloadTooLarge(Exception):
-                                    pass
-                                raise StreamPayloadTooLarge()
+                                    def __init__(self, limit_bytes: int):
+                                        self.limit_bytes = limit_bytes
+                                raise StreamPayloadTooLarge(self.owner_max_bytes)
+                            if total_bytes > self.max_bytes:
+                                is_owner = verify_session_from_scope(scope, settings=settings)
+                                if not is_owner:
+                                    class StreamPayloadTooLarge(Exception):
+                                        def __init__(self, limit_bytes: int):
+                                            self.limit_bytes = limit_bytes
+                                    raise StreamPayloadTooLarge(self.max_bytes)
                         return message
 
                     try:
                         await self.app(scope, bounded_receive, send)
                         return
+                    except HTTPException as exc:
+                        response = JSONResponse(
+                            status_code=exc.status_code,
+                            content={"detail": exc.detail},
+                            headers=exc.headers or {},
+                        )
+                        await response(scope, receive, send)
+                        return
                     except Exception as exc:
                         if exc.__class__.__name__ == "StreamPayloadTooLarge":
+                            limit_bytes = getattr(exc, "limit_bytes", self.max_bytes)
                             response = JSONResponse(
                                 status_code=413,
                                 content={
                                     "status": "error",
                                     "error_type": "PAYLOAD_TOO_LARGE",
-                                    "detail": f"Request stream payload exceeds maximum allowed size of {effective_max} bytes in public demo mode.",
+                                    "detail": f"Request stream payload exceeds maximum allowed size of {limit_bytes} bytes in public demo mode.",
                                 },
                             )
                             await response(scope, receive, send)
@@ -174,7 +208,7 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
     cors_kwargs = {
         "allow_origins": settings.cors_origins,
         "allow_credentials": True,
-        "allow_methods": ["GET", "POST", "OPTIONS", "HEAD"],
+        "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
         "allow_headers": ["*"],
     }
     if getattr(settings, "cors_origin_regex", None):
@@ -238,14 +272,92 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
     app.include_router(laboratory_router)
 
     # ---------------------------------------------------------
+    # Owner Mode Server-Managed Session Endpoints (HttpOnly Cookie + CSRF)
+    # ---------------------------------------------------------
+    class OwnerSessionLoginRequest(BaseModel):
+        owner_key: Optional[str] = None
+
+    @app.post("/api/auth/session")
+    def create_owner_session(request: Request, body: Optional[OwnerSessionLoginRequest] = None):
+        current_settings = get_settings()
+        provided_key = body.owner_key if (body and body.owner_key) else get_owner_token_from_request(request)
+        session_info = authenticate_owner_login(request, provided_key, settings=current_settings)
+
+        if current_settings.session_cookie_secure is not None:
+            is_secure = current_settings.session_cookie_secure
+        else:
+            is_secure = is_https_request(request, settings=current_settings)
+
+        samesite_val = current_settings.session_cookie_samesite
+        if samesite_val not in ("lax", "strict", "none"):
+            samesite_val = "lax"
+
+        resp = JSONResponse(
+            status_code=200,
+            content={
+                "authenticated": True,
+                "mode": "owner",
+                "expires_at": session_info["exp"],
+                "csrf_token": session_info["csrf_token"],
+            },
+        )
+        resp.set_cookie(
+            key=current_settings.session_cookie_name,
+            value=session_info["cookie_value"],
+            max_age=session_info["ttl"],
+            httponly=True,
+            secure=is_secure,
+            samesite=samesite_val,
+            path="/",
+        )
+        return resp
+
+    @app.get("/api/auth/session")
+    def get_owner_session_status(request: Request):
+        current_settings = get_settings()
+        session_data = get_verified_owner_session(request, settings=current_settings)
+        if session_data:
+            return {
+                "authenticated": True,
+                "mode": "owner",
+                "expires_at": session_data["exp"],
+                "csrf_token": session_data["csrf"],
+            }
+        return {
+            "authenticated": False,
+            "mode": "public-demo" if current_settings.demo_mode else "read-write",
+        }
+
+    @app.post("/api/auth/logout")
+    def logout_owner_session(request: Request):
+        current_settings = get_settings()
+        validate_trusted_origin(request, settings=current_settings)
+        session_data = get_verified_owner_session(request, settings=current_settings)
+        if session_data:
+            validate_csrf_for_request(request, session_data, settings=current_settings)
+        cookie_val = request.cookies.get(current_settings.session_cookie_name)
+        OWNER_SESSION_MANAGER.revoke_session(cookie_val, current_settings.session_secret)
+
+        resp = JSONResponse(
+            status_code=200,
+            content={
+                "authenticated": False,
+                "mode": "public-demo" if current_settings.demo_mode else "read-write",
+            },
+        )
+        resp.delete_cookie(key=current_settings.session_cookie_name, path="/")
+        return resp
+
+    # ---------------------------------------------------------
     # Core Historical & Telemetry Endpoints (Preserved 100%)
     # ---------------------------------------------------------
     @app.get("/api/health")
     def health(request: Request):
-        is_owner = is_owner_authorized(request)
+        current_settings = get_settings()
+        is_owner = is_owner_authorized(request, settings=current_settings)
         if is_owner:
             mode = "owner"
-        elif settings.demo_mode:
+        elif current_settings.demo_mode:
             mode = "public-demo"
         else:
             mode = "read-write"
@@ -357,7 +469,7 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
             is_owner = is_owner_authorized(request)
             if settings.demo_mode and not is_owner:
                 raise HTTPException(status_code=403, detail="Model unloading is forbidden in public demo mode.")
-            return ModelServer.unload_model(is_owner=is_owner)
+            return ModelServer.unload_model()
         except HTTPException:
             raise
         except Exception as exc:

@@ -71,7 +71,7 @@ graph TD
   - Dynamically profiles workload shapes and operational phases.
   - Automatically routes **training** to cuBLASLt epilogue-fused PyTorch (optimizing autograd backward pass throughput) and **inference** to custom CUDA WMMA kernels.
 - **NEXORA GPT Pretrained Language Models**:
-  - **NEXORA GPT-86.8M**: Production foundation model certified across 12,208 optimizer steps (50,004,608 tokens trained, final validation loss 1.9383, validation perplexity 6.95).
+  - **NEXORA GPT-86.8M**: Production foundation model certified across 12,208 optimizer steps (50,001,920 final cumulative tokens; best checkpoint at Step 12,000 with 49,149,952 tokens, validation loss 1.9383, validation perplexity 6.95).
   - **NEXORA GPT-100M**: Target preset architecture ($92,133,888$ parameters) and exploratory pilot checkpoint (15 steps, $85.94\text{M}$ active params, truthfully marked `is_partially_trained: true`).
 - **AI Training Studio & Multi-Backend Orchestrator**:
   - Supports 7 distinct architectures (`transformer_1m`, `transformer_25m`, `transformer_50m`, `transformer_100m`, `resnet18`, `cifar10_mlp`, `baseline_mlp`).
@@ -183,6 +183,28 @@ npm run build
 npm run preview -- --host 127.0.0.1 --port 4173
 ```
 
+### Public Demo & Secure Owner Mode Configuration
+
+NEXORA supports a hardened **Public Demo Mode** (`CUDA_ENGINE_DEMO_MODE=1`) for single-server public demonstrations (e.g., via `.\start_public_demo.bat` and Cloudflare Tunnel) alongside server-managed **Owner Mode** (`HttpOnly` signed session cookies + CSRF protection).
+
+| Variable | Default | Required for Owner Mode | Purpose |
+|---|---|:---:|---|
+| `CUDA_ENGINE_DEMO_MODE` | `0` | Optional (`1` for public demo) | Enables public sandbox restrictions (32 KB payload cap, model whitelist, hardware redaction). |
+| `CUDA_ENGINE_OWNER_KEY` | `""` (empty) | **Yes** | Secret owner credential validated at `POST /api/auth/session` (rate-limited: 10 failures / 300s / IP). Fails closed if empty. |
+| `CUDA_ENGINE_SESSION_SECRET` | `""` (empty) | **Yes** | HMAC-SHA256 signing secret for `HttpOnly` owner session cookies. Fails closed (`503`) if empty; no insecure default. |
+| `CUDA_ENGINE_TRUSTED_HOSTS` | `127.0.0.1,localhost,testserver` | Optional | Comma-separated trusted hostnames for `Host`-header & CSRF origin validation (also honors `CUDA_ENGINE_CORS_ORIGINS` / `CUDA_ENGINE_CORS_ORIGIN_REGEX`). |
+| `CUDA_ENGINE_TRUSTED_PROXIES` | `127.0.0.1,::1,localhost,testclient` | Optional | Comma-separated reverse-proxy IPs trusted to supply `X-Forwarded-Proto` and `X-Forwarded-For` / `CF-Connecting-IP`. |
+
+**Generating Cryptographically Strong Secrets:**
+```powershell
+.\.venv\Scripts\python.exe -c "import secrets; print('OWNER_KEY=' + secrets.token_urlsafe(32)); print('SESSION_SECRET=' + secrets.token_urlsafe(32))"
+```
+
+**Production & Reverse-Proxy Requirements:**
+- Always run with a single worker (`--workers 1`, the Uvicorn default) so in-memory session revocations and rate-limit counters remain consistent.
+- When serving behind HTTPS (e.g., Cloudflare Tunnel), `X-Forwarded-Proto: https` from a trusted loopback proxy automatically sets the `Secure` cookie attribute (`CUDA_ENGINE_SESSION_COOKIE_SECURE=1` can also force it explicitly).
+- See [`.env.example`](.env.example) for a safe template (never commit real secrets).
+
 ---
 
 ## 6. Pretrained Models & Scientific Lineage Truthfulness
@@ -191,12 +213,12 @@ The platform maintains absolute scientific integrity by strictly distinguishing 
 
 ```mermaid
 graph TD
-    subgraph M1 ["Certified Foundation Model (Intended Public Release — CC-BY-4.0; Release Auth Pending)"]
+    subgraph M1 ["Certified Foundation Model (Public Release Authorized — CC-BY-4.0)"]
         A1["NEXORA GPT-86.8M"]
         A2["Weights: checkpoints/transformer/pretraining_50m_campaign/best_model.pt"]
-        A3["Pretraining: 12,208 Steps | 50,004,608 Tokens"]
+        A3["Pretraining: 12,208 Steps | 50,001,920 Final Tokens (49,149,952 Best @ Step 12,000)"]
         A4["Validation: Loss 1.9383 | Perplexity 6.95"]
-        A5["Status: Production Ready | CC-BY-4.0 Selected (Release Auth Pending)"]
+        A5["Status: Production Ready | CC-BY-4.0 (Authorized Nov 24, 2026)"]
         A1 --> A2 --> A3 --> A4 --> A5
     end
 
@@ -204,7 +226,7 @@ graph TD
         B1["NEXORA GPT-100M Pilot"]
         B2["Weights: checkpoints/transformer/flagship_100m_pilot/best_model.pt"]
         B3["Pretraining: 15 Steps (Exploratory Smoke Run)"]
-        B4["Validation: Step Loss 5.3174"]
+        B4["Step 15 Train Loss: 5.3174 | Step 10 Val Loss: 5.6888"]
         B5["Status: Internal Fixture | Withheld from Public Distribution"]
         B1 --> B2 --> B3 --> B4 --> B5
     end
@@ -213,7 +235,7 @@ graph TD
 ### Model Architectural Comparison
 | Parameter / Metric | NEXORA GPT-86.8M (Production Campaign) | NEXORA GPT-100M (Preset Target) | NEXORA GPT-100M (Pilot Checkpoint) |
 | :--- | :--- | :--- | :--- |
-| **Model Role** | Certified Pretrained Foundation Model (Intended Public — CC-BY-4.0; Release Auth Pending) | Full Flagship Architecture Specification | Exploratory Architecture Verification (Internal Only) |
+| **Model Role** | Certified Pretrained Foundation Model (Public Release Authorized — CC-BY-4.0) | Full Flagship Architecture Specification | Exploratory Architecture Verification (Internal Only) |
 | **Exact Parameters** | **86,825,472** | **92,133,888** | **85,940,736** (pilot vocab subset) |
 | **Layers / Heads / Hidden** | 12 Layers / 12 Heads / $d=768$ | 12 Layers / 12 Heads / $d=768$ | 12 Layers / 12 Heads / $d=768$ |
 | **Feed-Forward Dimension** | $d_{\text{ff}} = 3072$ | $d_{\text{ff}} = 3072$ | $d_{\text{ff}} = 3072$ |
@@ -221,11 +243,11 @@ graph TD
 | **Context Length ($T$)** | 256 | 1024 | 128 |
 | **Weight Tying** | Enabled | Enabled | Enabled |
 | **Steps Trained** | **12,208 steps** | — | **15 steps** |
-| **Tokens Processed** | **50,004,608 tokens** | — | ~15,360 tokens |
-| **Loss / Perplexity** | Val Loss: **1.9383** / PPL: **6.95** | — | Step Loss: **5.3174** |
+| **Tokens Processed** | **50,001,920 tokens** (Final Step 12,208; **49,149,952** @ Best Step 12,000) | — | **11,520 tokens** (15 steps; Step 10 best checkpoint: 7,936 total / 7,680 step budget) |
+| **Loss / Perplexity** | Val Loss: **1.9383** / PPL: **6.95** (Best @ Step 12,000) | — | Step 15 Train Loss: **5.3174** / Step 10 Val Loss: **5.6888** |
 | **Registry Flag** | `is_partially_trained: false` | — | `is_partially_trained: true` |
 | **Generation Latency** | **17.68–18.49 ms/token** | Estimated ~20 ms/token | **20.95 ms/token** (47.7 tok/s) |
-| **VRAM Footprint** | **344.8 MB** (Inference) | Estimated ~520 MB | **342.1 MB** (Inference) |
+| **VRAM Footprint** | **343.64 MB** peak inference (**344.82 MB** baseline/cleanup) | Estimated ~520 MB | **342.1 MB** (Inference) |
 
 ---
 
@@ -351,5 +373,5 @@ The platform follows strict packaging rules configured via [`.gitignore`](.gitig
 ## License
 
 - **Software Source Code & Custom CUDA Kernels**: Licensed under the [MIT License](LICENSE) (Copyright © 2026 CUDA GPU Acceleration Engine Contributors).
-- **NEXORA GPT-86.8M Model Weights**: Governed by [Creative Commons Attribution 4.0 International (CC-BY-4.0)](https://creativecommons.org/licenses/by/4.0/) — see [MODEL_CARD.md](MODEL_CARD.md) (Intended distribution: Public; Final release authorization: Pending).
+- **NEXORA GPT-86.8M Model Weights**: Governed by [Creative Commons Attribution 4.0 International (CC-BY-4.0)](https://creativecommons.org/licenses/by/4.0/) — see [MODEL_CARD.md](MODEL_CARD.md) (Public distribution authorized by Project Owner on November 24, 2026).
 - **NEXORA GPT-100M Pilot Checkpoint**: Internal engineering benchmark material (withheld from public distribution).
