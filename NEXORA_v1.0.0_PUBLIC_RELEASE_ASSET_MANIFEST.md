@@ -16,7 +16,7 @@
 
 This document specifies the exact, cryptographically verified asset manifest for the official **NEXORA v1.0.0** public release on GitHub.
 
-To maintain strict compliance with release governance, the certified `v1.0.0-rc4` source distribution archive is preserved **completely unmodified** (byte size: `1,558,575 bytes`, SHA-256: `DBDD670654F15955FEF46F9CEF9EB5E8E5CDCDD7E2ECB407C566C28EDECB5AF0`). Release Candidate 4 embeds canonical root `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES.md` documents, along with pre-built production frontend assets (`frontend/dist/`), ensuring autonomous single-server deployment out of the box. Historical candidates (RC1, RC2, RC3) remain preserved in `dist/`.
+To maintain strict compliance with release governance, the historical `v1.0.0-rc4` source distribution archive is preserved **completely unmodified** (byte size: `1,558,575 bytes`, SHA-256: `DBDD670654F15955FEF46F9CEF9EB5E8E5CDCDD7E2ECB407C566C28EDECB5AF0`) with its own historical 388-file contents. For **GA v1.0.0**, the public source distribution uses the exact **291-path binary-free source-only manifest** (`dist/cuda-acceleration-engine-v1.0.0-source.zip` and `dist/cuda-acceleration-engine-v1.0.0-checksums.sha256`), accompanied by pre-built production frontend assets (`frontend/dist/`) and canonical root `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES.md` documents. Historical candidates (RC1, RC2, RC3, RC4) remain preserved in `dist/`.
 
 Furthermore, in strict adherence to model redistribution compliance, model weights are governed under a dual-regime licensing structure: the production foundation model (**NEXORA GPT-86.8M**) has been assigned **Creative Commons Attribution 4.0 International (CC-BY-4.0)** and authorized for public distribution by the Project Owner on November 24, 2026, while the exploratory prototype (**NEXORA GPT-100M Pilot**) is classified strictly as internal engineering material and permanently withheld from public release.
 
@@ -87,17 +87,22 @@ Due to GitHub's 100 MB per-file upload ceiling and open-source licensing governa
 
 ---
 
-## 5. Technical Disclosure: Test Suite Executable Fixture
+## 5. Technical Disclosure: Historical RC4 Fixture vs. GA v1.0.0 Source-Only Exclusions
 
-The source archive packages one compiled executable inside `results/phase2_verification_20261016/`:
+### 5.1 Historical RC4 Package Contents (`original_run/benchmark_suite.exe`)
+The **historical RC4 source archive** (`dist/cuda-acceleration-engine-v1.0.0-rc4-source.zip`) packaged one compiled executable inside `results/phase2_verification_20261016/`:
 - **File:** `results/phase2_verification_20261016/original_run/benchmark_suite.exe`
 - **File Size:** `115,712 bytes`
 - **SHA-256:** `6569BB1E75184460420B3C83050FD30CAF22423B89A9D0D4E7A39940D4B33DBC`
 - **Provenance:** Compiled on October 16, 2026, using MSVC 19.51 and CUDA Toolkit from the source files in `src/benchmark_main.cu`, `src/gpu_check.cu`, `src/matmul.cu`, `src/vector_add.cu`, and `src/benchmark_export.cpp`.
-- **Purpose & Technical Necessity:**
-  - *Consumer Runtime:* **Not Executed.** Consumers do not run this binary for engine startup, inference, or training.
-  - *Test Suite Verification:* **Strictly Required.** Automated test `backend/tests/test_data.py` (`test_actual_phase2_results_and_manifest`) computes SHA-256 digests over all files registered in `results/phase2_verification_20261016/manifest.json`. Removing this fixture would break manifest auditing and cause automated regression tests to fail in clean-room environments.
-- **Safety Confirmation:** Benign, non-malicious static verification fixture compiled directly from the open-source repository.
+- **Historical RC4 Role:** Preserved unmodified inside the frozen RC4 archive for historical Phase 2 manifest verification (`results/phase2_verification_20261016/manifest.json`).
+
+### 5.2 GA v1.0.0 Binary-Free Source Archive (`291`-Path Manifest)
+In contrast to the historical RC4 snapshot, **GA v1.0.0** uses the exact **291-path source-only manifest** (`dist/cuda-acceleration-engine-v1.0.0-source.zip`) and excludes all compiled binaries and checkpoint weights:
+1. **Excluded Benchmark Executables (`3` files):** `bin/benchmark_suite.exe`, `bin/benchmark_regression.exe`, and `results/phase2_verification_20261016/original_run/benchmark_suite.exe` are excluded from the GA source archive. `backend/data.py` (`ArtifactStore.SOURCE_EXCLUDED_BINARY_ARTIFACTS`) classifies these absent binaries as `not_distributed` (`source_only_matched`) while strictly verifying SHA-256 integrity on all distributed source and fixture files.
+2. **Excluded Diagnostic Executable (`bin/gpu_check.exe`):** `bin/gpu_check.exe` is a compiled diagnostic executable excluded from the GA source archive by the 291-path source manifest's directory/file allowlist (`bin/` is not included in the source-only package).
+3. **Excluded Seed Checkpoint (`checkpoints/test_checkpoint.pt`):** `checkpoints/test_checkpoint.pt` is not part of the GA v1.0.0 source archive (not required by the GA source test suite).
+4. **Model Weights Policies Preserved:** **NEXORA GPT-86.8M** (`best_model.pt`) remains excluded from the source archive for separate external distribution under **CC-BY-4.0** (authorized November 24, 2026), and **NEXORA GPT-100M Pilot** (`best_model.pt`) remains internal engineering material permanently withheld from public release.
 
 ---
 
