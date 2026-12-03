@@ -218,11 +218,28 @@ class ArtifactStore:
             if directory is None:
                 result["warnings"].append("Legacy benchmark timing is unverified; E2E may be a sum of event intervals.")
             if directory:
-                manifest = read_json(self._inside_root(directory / "manifest.json"))
-                expected = manifest.get(path.relative_to(self.root).as_posix(), {}).get("sha256")
-                if expected == result["source"]["sha256"]:
-                    result["source"]["provenance"] = "phase2_hash_verified"
-                else:
+                try:
+                    manifest = read_json(self._inside_root(directory / "manifest.json"))
+                    is_dual_hash_v2, entries = self._parse_phase2_manifest(manifest)
+                    rel_key = path.relative_to(self.root).as_posix()
+                    item = entries.get(rel_key)
+                    check = (
+                        self._verify_manifest_entry(
+                            rel_key,
+                            item,
+                            is_dual_hash_v2=is_dual_hash_v2,
+                            actual_override=result["source"]["sha256"],
+                            actual_bytes_override=path.stat().st_size,
+                        )
+                        if item is not None
+                        else {"status": "mismatch"}
+                    )
+                    if check["status"] == "matched":
+                        result["source"]["provenance"] = "phase2_hash_verified"
+                    else:
+                        result["source"]["provenance"] = "hash_mismatch"
+                        result["warnings"].append("Benchmark content does not match the Phase 2 manifest.")
+                except (OSError, ValueError, TypeError, KeyError):
                     result["source"]["provenance"] = "hash_mismatch"
                     result["warnings"].append("Benchmark content does not match the Phase 2 manifest.")
             result.update(rows=rows, system_info=document.get("system_info", {}),
@@ -403,6 +420,96 @@ class ArtifactStore:
         "results/phase2_verification_20261016/original_run/benchmark_suite.exe",
     })
 
+    @staticmethod
+    def _is_valid_sha256(value: Any) -> bool:
+        return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+    @staticmethod
+    def _parse_phase2_manifest(manifest: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        if "_manifest_meta" not in manifest:
+            return False, manifest
+        meta = manifest["_manifest_meta"]
+        if not isinstance(meta, dict) or meta.get("schema_version") != 2 or meta.get("verification_mode") != "dual_hash_v2":
+            raise ValueError("Invalid Phase 2 manifest metadata")
+        entries = {k: v for k, v in manifest.items() if k != "_manifest_meta"}
+        return True, entries
+
+    @staticmethod
+    def _is_valid_byte_count(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    def _verify_manifest_entry(
+        self,
+        relative: str,
+        item: Any,
+        *,
+        is_dual_hash_v2: bool,
+        actual_override: str | None = None,
+        actual_bytes_override: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(relative, str) or not isinstance(item, dict):
+            raise ValueError("Invalid Phase 2 manifest entry")
+        expected = item.get("sha256")
+        expected_valid = self._is_valid_sha256(expected)
+
+        path = self._inside_root(self.root / relative)
+        rel_norm = Path(relative).as_posix()
+        is_excluded_exe = rel_norm in self.SOURCE_EXCLUDED_BINARY_ARTIFACTS
+        source_expected = item.get("source_sha256")
+        expected_bytes = item.get("bytes")
+        source_bytes = item.get("source_bytes")
+
+        if not expected_valid:
+            entry_valid = False
+        elif is_dual_hash_v2:
+            bytes_valid = self._is_valid_byte_count(expected_bytes)
+            if is_excluded_exe:
+                entry_valid = bytes_valid and ("source_sha256" not in item) and ("source_bytes" not in item)
+            else:
+                entry_valid = (
+                    bytes_valid
+                    and self._is_valid_sha256(source_expected)
+                    and self._is_valid_byte_count(source_bytes)
+                )
+        else:
+            entry_valid = ("source_sha256" not in item) and ("source_bytes" not in item)
+
+        if actual_override is not None:
+            actual: str | None = actual_override
+            actual_bytes: int | None = actual_bytes_override
+            exists = True
+        else:
+            exists = path.is_file()
+            if exists:
+                actual = digest(path)
+                actual_bytes = path.stat().st_size
+            else:
+                actual = None
+                actual_bytes = None
+
+        if exists:
+            if not entry_valid:
+                status = "mismatch"
+            elif is_excluded_exe:
+                status = "matched" if (actual == expected and (not is_dual_hash_v2 or actual_bytes == expected_bytes)) else "mismatch"
+            elif not is_dual_hash_v2:
+                status = "matched" if actual == expected else "mismatch"
+            else:
+                historical_match = (actual == expected and actual_bytes == expected_bytes)
+                source_match = (actual == source_expected and actual_bytes == source_bytes)
+                status = "matched" if (historical_match or source_match) else "mismatch"
+        elif is_excluded_exe:
+            status = "not_distributed" if entry_valid else "mismatch"
+        else:
+            status = "mismatch"
+
+        return {
+            "path": relative,
+            "status": status,
+            "expected_sha256": expected,
+            "actual_sha256": actual,
+        }
+
     def verification(self) -> dict[str, Any]:
         directory = self.phase2_directory()
         checks: list[dict[str, Any]] = []
@@ -410,20 +517,9 @@ class ArtifactStore:
         if directory:
             try:
                 manifest = read_json(self._inside_root(directory / "manifest.json"))
-                for relative, item in manifest.items():
-                    rel_norm = Path(relative).as_posix()
-                    path = self._inside_root(self.root / relative)
-                    if path.is_file():
-                        actual = digest(path)
-                        status = "matched" if actual == item["sha256"] else "mismatch"
-                    elif rel_norm in self.SOURCE_EXCLUDED_BINARY_ARTIFACTS:
-                        actual = None
-                        status = "not_distributed"
-                    else:
-                        actual = None
-                        status = "mismatch"
-                    checks.append({"path": relative, "status": status,
-                                   "expected_sha256": item["sha256"], "actual_sha256": actual})
+                is_dual_hash_v2, entries = self._parse_phase2_manifest(manifest)
+                for relative, item in entries.items():
+                    checks.append(self._verify_manifest_entry(relative, item, is_dual_hash_v2=is_dual_hash_v2))
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 warnings.append(f"Manifest verification unavailable: {exc}")
         artifacts = [{"id": key, "name": path.name, "path": path.relative_to(self.root).as_posix(),

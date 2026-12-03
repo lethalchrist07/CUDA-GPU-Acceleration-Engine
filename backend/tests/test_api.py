@@ -86,3 +86,36 @@ def test_verification_api_exposes_source_only_status_and_classifications(tmp_pat
     assert statuses["results/phase2_verification_20261016/original_run/benchmark_suite.exe"] == "not_distributed"
     assert statuses["src/matmul.cu"] == "matched"
 
+
+def test_verification_and_benchmarks_api_with_committed_lf_source_files(tmp_path):
+    from backend.tests.test_data import _build_phase2_tree
+
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    with TestClient(create_app(tmp_path)) as test_client:
+        v_res = test_client.get("/api/verification")
+        b_res = test_client.get("/api/benchmarks")
+    assert v_res.status_code == 200
+    v_body = v_res.json()
+    assert v_body["manifest_status"] == "source_only_matched"
+    assert v_body["distributed_count"] == 14
+    assert v_body["matched_count"] == 14
+    assert v_body["mismatch_count"] == 0
+    assert v_body["not_distributed_count"] == 3
+    assert b_res.status_code == 200
+    assert b_res.json()["source"]["provenance"] == "phase2_hash_verified"
+
+
+def test_verification_api_reflects_byte_count_mismatch(tmp_path):
+    import json
+    from backend.tests.test_data import _build_phase2_tree
+
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    manifest["src/matmul.cu"]["bytes"] = manifest["src/matmul.cu"]["bytes"] + 5
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with TestClient(create_app(tmp_path)) as test_client:
+        res = test_client.get("/api/verification")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["manifest_status"] == "mismatch"
+    assert body["mismatch_count"] == 1
+

@@ -99,27 +99,47 @@ def test_nvidia_unavailable_metric_remains_null():
     assert result["gpus"][0]["memory_total_mib"] == 6144
 
 
-def _build_phase2_tree(tmp_path: Path, *, omit_excluded_binaries: bool = False) -> tuple[Path, dict[str, dict]]:
-    """Copy the 17-entry Phase 2 manifest and synthetic/real files into tmp_path."""
+def _build_phase2_tree(
+    tmp_path: Path,
+    *,
+    omit_excluded_binaries: bool = False,
+    use_source_lf: bool = False,
+    legacy_mode: bool = False,
+) -> tuple[Path, dict[str, dict]]:
+    """Copy the Phase 2 manifest and files into tmp_path."""
     import hashlib
     src_dir = ROOT / "results/phase2_verification_20261016"
     dst_dir = tmp_path / "results/phase2_verification_20261016"
     (dst_dir / "final_run").mkdir(parents=True)
-    (dst_dir / "final_run/benchmark_results.json").write_bytes((src_dir / "final_run/benchmark_results.json").read_bytes())
-    (dst_dir / "final_run/benchmark_results.csv").write_bytes((src_dir / "final_run/benchmark_results.csv").read_bytes())
 
     orig_manifest = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
     new_manifest: dict[str, dict] = {}
+    if not legacy_mode and "_manifest_meta" in orig_manifest:
+        new_manifest["_manifest_meta"] = dict(orig_manifest["_manifest_meta"])
+
     for rel, info in orig_manifest.items():
-        if omit_excluded_binaries and rel in ArtifactStore.SOURCE_EXCLUDED_BINARY_ARTIFACTS:
-            new_manifest[rel] = info
+        if rel == "_manifest_meta":
+            continue
+        is_excluded_exe = rel in ArtifactStore.SOURCE_EXCLUDED_BINARY_ARTIFACTS
+        if omit_excluded_binaries and is_excluded_exe:
+            new_manifest[rel] = dict(info)
             continue
         src_file = ROOT / rel
         dst_file = tmp_path / rel
         dst_file.parent.mkdir(parents=True, exist_ok=True)
-        payload = src_file.read_bytes()
+        raw_payload = src_file.read_bytes()
+        lf_payload = raw_payload.replace(b"\r\n", b"\n")
+        payload = lf_payload if (use_source_lf and not is_excluded_exe) else raw_payload
         dst_file.write_bytes(payload)
-        new_manifest[rel] = {"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
+        entry = {
+            "sha256": info["sha256"] if (use_source_lf and not is_excluded_exe) else hashlib.sha256(raw_payload).hexdigest(),
+            "bytes": info["bytes"] if (use_source_lf and not is_excluded_exe) else len(raw_payload),
+        }
+        if not legacy_mode and not is_excluded_exe:
+            entry["source_sha256"] = info.get("source_sha256", hashlib.sha256(lf_payload).hexdigest())
+            entry["source_bytes"] = info.get("source_bytes", len(lf_payload))
+        new_manifest[rel] = entry
+
     (dst_dir / "manifest.json").write_text(json.dumps(new_manifest), encoding="utf-8")
     return dst_dir, new_manifest
 
@@ -170,6 +190,85 @@ def test_corrupted_excluded_binary_still_reports_mismatch(tmp_path):
     assert by_path["bin/benchmark_suite.exe"]["status"] == "mismatch"
 
 
+def test_byte_count_mismatch_on_distributed_file_fails_verification(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    manifest["src/matmul.cu"]["bytes"] = manifest["src/matmul.cu"]["bytes"] + 1
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+@pytest.mark.parametrize("bad_bytes", [None, -1, True, False, "13419", 13419.5])
+def test_invalid_or_missing_byte_count_in_updated_manifest_fails(tmp_path, bad_bytes):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    if bad_bytes is None:
+        del manifest["src/matmul.cu"]["bytes"]
+    else:
+        manifest["src/matmul.cu"]["bytes"] = bad_bytes
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_invalid_byte_count_on_absent_excluded_exe_fails_safely(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    del manifest["bin/benchmark_suite.exe"]["bytes"]
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["bin/benchmark_suite.exe"]["status"] == "mismatch"
+    assert by_path["bin/benchmark_regression.exe"]["status"] == "not_distributed"
+
+
+def test_legacy_manifest_without_bytes_retains_compatibility(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, legacy_mode=True)
+    del manifest["src/matmul.cu"]["bytes"]
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "source_only_matched"
+
+
+def test_incorrect_source_byte_count_fails_verification(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    manifest["src/matmul.cu"]["source_bytes"] = manifest["src/matmul.cu"]["source_bytes"] + 1
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+@pytest.mark.parametrize("bad_source_bytes", [None, -1, True, False, "13113", 13113.5])
+def test_invalid_or_missing_source_byte_count_fails(tmp_path, bad_source_bytes):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    if bad_source_bytes is None:
+        del manifest["src/matmul.cu"]["source_bytes"]
+    else:
+        manifest["src/matmul.cu"]["source_bytes"] = bad_source_bytes
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_cross_pair_hash_and_bytes_mix_rejected(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    # Swap source_bytes to historical bytes so LF file has matching source_sha256 but mismatched source_bytes
+    manifest["src/matmul.cu"]["source_bytes"] = manifest["src/matmul.cu"]["bytes"]
+    manifest["src/matmul.cu"]["bytes"] = 999999
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
 def test_unrelated_missing_executable_reports_mismatch(tmp_path):
     dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
     manifest["bin/gpu_check.exe"] = {"sha256": "0" * 64, "bytes": 123}
@@ -178,3 +277,153 @@ def test_unrelated_missing_executable_reports_mismatch(tmp_path):
     assert ver["manifest_status"] == "mismatch"
     by_path = {c["path"]: c for c in ver["checks"]}
     assert by_path["bin/gpu_check.exe"]["status"] == "mismatch"
+
+
+def test_source_only_committed_lf_bytes_match_source_sha256(tmp_path):
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    store = ArtifactStore(tmp_path)
+    ver = store.verification()
+    assert ver["status"] == "available"
+    assert ver["manifest_status"] == "source_only_matched"
+    assert ver["distributed_count"] == 14
+    assert ver["matched_count"] == 14
+    assert ver["mismatch_count"] == 0
+    assert ver["not_distributed_count"] == 3
+    bench = store.benchmarks()
+    assert bench["source"]["provenance"] == "phase2_hash_verified"
+
+
+def test_source_only_lf_one_byte_edit_fails_both_hashes(tmp_path):
+    _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    target = tmp_path / "src/matmul.cu"
+    data = bytearray(target.read_bytes())
+    data[0] = ord(" ") if data[0] != ord(" ") else ord("/")
+    target.write_bytes(bytes(data))
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_malformed_source_sha256_fails_safely(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    manifest["src/matmul.cu"]["source_sha256"] = "not-a-valid-sha256"
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_missing_source_sha256_in_updated_manifest_fails_safely(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    del manifest["src/matmul.cu"]["source_sha256"]
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_legacy_manifest_without_meta_retains_strict_sha256(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, legacy_mode=True)
+    assert "_manifest_meta" not in manifest
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "source_only_matched"
+    # Even if source_sha256 is injected without _manifest_meta, legacy mode rejects LF mismatch
+    lf_bytes = (tmp_path / "src/matmul.cu").read_bytes().replace(b"\r\n", b"\n")
+    (tmp_path / "src/matmul.cu").write_bytes(lf_bytes)
+    import hashlib
+    manifest["src/matmul.cu"]["source_sha256"] = hashlib.sha256(lf_bytes).hexdigest()
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver_after = ArtifactStore(tmp_path).verification()
+    assert ver_after["manifest_status"] == "mismatch"
+
+
+def test_excluded_executable_with_source_sha256_rejected(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=False)
+    manifest["bin/benchmark_suite.exe"]["source_sha256"] = manifest["bin/benchmark_suite.exe"]["sha256"]
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["bin/benchmark_suite.exe"]["status"] == "mismatch"
+
+
+def test_byte_count_mismatch_on_distributed_file_fails_verification(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    manifest["src/matmul.cu"]["bytes"] = manifest["src/matmul.cu"]["bytes"] + 1
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+@pytest.mark.parametrize("bad_bytes", [None, -1, True, False, "13419", 13419.5])
+def test_invalid_or_missing_byte_count_in_updated_manifest_fails(tmp_path, bad_bytes):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    if bad_bytes is None:
+        del manifest["src/matmul.cu"]["bytes"]
+    else:
+        manifest["src/matmul.cu"]["bytes"] = bad_bytes
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_invalid_byte_count_on_absent_excluded_exe_fails_safely(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True)
+    del manifest["bin/benchmark_suite.exe"]["bytes"]
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["bin/benchmark_suite.exe"]["status"] == "mismatch"
+    assert by_path["bin/benchmark_regression.exe"]["status"] == "not_distributed"
+
+
+def test_legacy_manifest_without_bytes_retains_compatibility(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, legacy_mode=True)
+    del manifest["src/matmul.cu"]["bytes"]
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "source_only_matched"
+
+
+def test_incorrect_source_byte_count_fails_verification(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    manifest["src/matmul.cu"]["source_bytes"] = manifest["src/matmul.cu"]["source_bytes"] + 1
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+@pytest.mark.parametrize("bad_source_bytes", [None, -1, True, False, "13113", 13113.5])
+def test_invalid_or_missing_source_byte_count_fails(tmp_path, bad_source_bytes):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    if bad_source_bytes is None:
+        del manifest["src/matmul.cu"]["source_bytes"]
+    else:
+        manifest["src/matmul.cu"]["source_bytes"] = bad_source_bytes
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
+
+
+def test_cross_pair_hash_and_bytes_mix_rejected(tmp_path):
+    dst_dir, manifest = _build_phase2_tree(tmp_path, omit_excluded_binaries=True, use_source_lf=True)
+    # Swap source_bytes to historical bytes so LF file has matching source_sha256 but mismatched source_bytes
+    manifest["src/matmul.cu"]["source_bytes"] = manifest["src/matmul.cu"]["bytes"]
+    manifest["src/matmul.cu"]["bytes"] = 999999
+    (dst_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    ver = ArtifactStore(tmp_path).verification()
+    assert ver["manifest_status"] == "mismatch"
+    by_path = {c["path"]: c for c in ver["checks"]}
+    assert by_path["src/matmul.cu"]["status"] == "mismatch"
