@@ -101,13 +101,23 @@ class HardwareMonitor:
     def __init__(
         self,
         device_id: int = 0,
-        warn_temp_c: float = 75.0,
-        max_temp_c: float = 83.0,
+        warn_temp_c: Optional[float] = None,
+        max_temp_c: Optional[float] = None,
         log_file: Optional[str] = "results/hardware_telemetry.csv",
     ):
+        default_warn = 75.0
+        default_max = 82.0
+        try:
+            from backend.config import get_settings
+            settings = get_settings()
+            default_warn = float(settings.demo_max_temperature_c)
+            default_max = float(settings.thermal_throttle_threshold_c)
+        except Exception:
+            pass
+
         self.device_id = device_id
-        self.warn_temp_c = warn_temp_c
-        self.max_temp_c = max_temp_c
+        self.warn_temp_c = default_warn if warn_temp_c is None else float(warn_temp_c)
+        self.max_temp_c = default_max if max_temp_c is None else float(max_temp_c)
         self.log_file = log_file
         self.history: List[Dict[str, Any]] = []
 
@@ -204,14 +214,22 @@ class HardwareMonitor:
 
         return telemetry
 
-    def check_thermal_safety(self) -> Tuple[bool, Optional[str]]:
+    def check_thermal_safety(self, fail_closed: bool = True) -> Tuple[bool, Optional[str]]:
         """
         Verify that GPU operating temperature remains within safe manufacturer boundaries.
+        Bypasses checks when CUDA is unavailable (CPU-only mode).
         Returns: (is_safe, warning_or_error_message)
         """
+        if not torch.cuda.is_available():
+            return True, None
+
         telemetry = self.get_telemetry()
         temp = telemetry.get("temperature_c")
         if temp is None:
+            if fail_closed:
+                msg = "GPU thermal telemetry unavailable; cannot verify safe operating temperature."
+                logger.error(msg)
+                return False, msg
             return True, None
 
         if temp >= self.max_temp_c:
@@ -229,6 +247,52 @@ class HardwareMonitor:
             )
             logger.warning(msg)
             return True, msg
+
+        return True, None
+
+    def check_vram_safety(
+        self,
+        min_free_mb: Optional[float] = None,
+        fail_closed: bool = True,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Verify that physical free GPU VRAM meets the configured reserve threshold
+        using torch.cuda.mem_get_info.
+        Bypasses checks when CUDA is unavailable (CPU-only mode).
+        """
+        if not torch.cuda.is_available():
+            return True, None
+
+        threshold_mb = min_free_mb
+        if threshold_mb is None:
+            threshold_mb = 2000.0
+            try:
+                from backend.config import get_settings
+                settings = get_settings()
+                threshold_mb = float(
+                    settings.demo_min_vram_reserve_mb if settings.demo_mode else settings.max_vram_reserve_mb
+                )
+            except Exception:
+                pass
+
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(self.device_id)
+            free_mb = free_bytes / (1024.0 * 1024.0)
+        except Exception as exc:
+            if fail_closed:
+                msg = f"GPU physical VRAM telemetry unavailable ({exc}); cannot verify safe memory reserve."
+                logger.error(msg)
+                return False, msg
+            logger.warning(f"Could not query CUDA mem_get_info: {exc}")
+            return True, None
+
+        if free_mb < threshold_mb:
+            msg = (
+                f"Insufficient physical GPU VRAM: {free_mb:.1f} MB free is below the "
+                f"configured reserve threshold ({threshold_mb:.0f} MB)."
+            )
+            logger.error(msg)
+            return False, msg
 
         return True, None
 

@@ -338,22 +338,35 @@ class TrainingOrchestrator:
             is_gpu_job = backend in ("GPU_NATIVE", "GPU_CUSTOM")
 
             if is_gpu_job:
-                # Acquire GPU mutual exclusion lock (blocks other GPU jobs safely)
+                # Acquire GPU mutual exclusion lock (blocks other GPU jobs/inference safely)
                 self.gpu_lock.acquire()
                 self.active_gpu_job_id = job_id
 
-            # Launch job worker in dedicated thread
-            t = threading.Thread(
-                target=self._run_job_worker,
-                args=(job_id, is_gpu_job),
-                name=f"Worker-{job_id}",
-            )
-            with self.active_jobs_lock:
-                if job_id in self.active_jobs:
-                    self.active_jobs[job_id]["thread"] = t
+            try:
+                # Launch job worker in dedicated thread
+                t = threading.Thread(
+                    target=self._run_job_worker,
+                    args=(job_id, is_gpu_job),
+                    name=f"Worker-{job_id}",
+                )
+                with self.active_jobs_lock:
+                    if job_id in self.active_jobs:
+                        self.active_jobs[job_id]["thread"] = t
 
-            t.start()
-            self.queue.task_done()
+                t.start()
+            except Exception as exc:
+                logger.error(f"Failed to start worker thread for job {job_id}: {exc}", exc_info=True)
+                with self.active_jobs_lock:
+                    self.active_jobs.pop(job_id, None)
+                if is_gpu_job:
+                    self.active_gpu_job_id = None
+                    try:
+                        self.gpu_lock.release()
+                    except RuntimeError:
+                        pass
+                self.job_store.fail_job(job_id, f"Worker startup failed: {exc}")
+            finally:
+                self.queue.task_done()
 
     def _run_job_worker(self, job_id: str, is_gpu_job: bool) -> None:
         """Worker thread executing the full training lifecycle with guards and cleanup."""
@@ -368,16 +381,18 @@ class TrainingOrchestrator:
             or job["status"] in ("CANCELLED", "CANCEL_REQUESTED", "FAILED", "COMPLETED")
             or cancel_event.is_set()
         ):
-            if job and job["status"] in ("QUEUED", "CANCEL_REQUESTED"):
-                self.job_store.cancel_job(job_id)
-            if is_gpu_job:
-                self.active_gpu_job_id = None
-                try:
-                    self.gpu_lock.release()
-                except RuntimeError:
-                    pass
-            with self.active_jobs_lock:
-                self.active_jobs.pop(job_id, None)
+            try:
+                if job and job["status"] in ("QUEUED", "CANCEL_REQUESTED"):
+                    self.job_store.cancel_job(job_id)
+            finally:
+                if is_gpu_job:
+                    self.active_gpu_job_id = None
+                    try:
+                        self.gpu_lock.release()
+                    except RuntimeError:
+                        pass
+                with self.active_jobs_lock:
+                    self.active_jobs.pop(job_id, None)
             return
 
         cfg = job["config"]
@@ -400,6 +415,16 @@ class TrainingOrchestrator:
         try:
             if cancel_event.is_set():
                 raise TrainingCancelledException("Job was cancelled before dataloader setup.")
+
+            if is_gpu_job and torch.cuda.is_available():
+                from engine.device.hardware_monitor import HardwareMonitor
+                monitor = HardwareMonitor(log_file=None)
+                thermal_ok, thermal_msg = monitor.check_thermal_safety(fail_closed=True)
+                if not thermal_ok:
+                    raise RuntimeError(thermal_msg or "GPU thermal safety check failed.")
+                vram_ok, vram_msg = monitor.check_vram_safety(fail_closed=True)
+                if not vram_ok:
+                    raise RuntimeError(vram_msg or "GPU VRAM safety check failed.")
 
             norm_model = cfg.get("model_id", "cifar10_mlp")
             norm_backend = cfg.get("backend", "GPU_CUSTOM")

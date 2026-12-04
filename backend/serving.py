@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -42,9 +43,16 @@ import threading
 from fastapi import HTTPException, status
 from backend.config import get_settings
 
+# Documented Lock Acquisition Order (strictly acyclic):
+#   1. _INFERENCE_LOCK (non-blocking, public demo concurrency gate -> HTTP 429)
+#   2. _SERVING_LOCK   (RLock, serializes ModelServer state & inference)
+#   3. orch.gpu_lock   (non-blocking in ModelServer/laboratory -> conflict;
+#                       blocking only in TrainingOrchestrator._scheduler_loop,
+#                       which never acquires _INFERENCE_LOCK or _SERVING_LOCK)
 _SERVING_LOCK = threading.RLock()
 # Shared non-blocking atomic concurrency lock for public demo mode inference
 _INFERENCE_LOCK = threading.Lock()
+_GPU_LEASE_STATE = threading.local()
 
 PUBLIC_DEMO_MODELS = {
     "resnet18_cifar10": {
@@ -245,16 +253,62 @@ class ModelServer:
             return None
 
     @classmethod
-    def _enforce_demo_hardware_safeguards(cls, device: Any) -> None:
+    @contextmanager
+    def _gpu_execution_guard(cls, device: Any):
         """
-        Enforce 1,024 MB free VRAM reserve and 75°C temperature threshold in Demo Mode.
-        Fails closed with HTTP 503 if GPU temperature cannot be verified on GPU paths.
+        Coordinate GPU access between ModelServer and TrainingOrchestrator.
+        Acquires orch.gpu_lock non-blockingly (re-entrantly per-thread via _GPU_LEASE_STATE)
+        so deadlock is impossible and TOCTOU checks on active_gpu_job_id are eliminated.
+        CPU-only execution safely bypasses GPU locking.
+        """
+        torch = get_torch()
+        dev_type = getattr(device, "type", str(device).split(":")[0].lower())
+        if torch is None or dev_type != "cuda" or not torch.cuda.is_available():
+            yield
+            return
+
+        depth = getattr(_GPU_LEASE_STATE, "depth", 0)
+        if depth > 0:
+            _GPU_LEASE_STATE.depth = depth + 1
+            try:
+                yield
+            finally:
+                _GPU_LEASE_STATE.depth = depth
+            return
+
+        from engine.training.orchestrator import TrainingOrchestrator
+        orch = TrainingOrchestrator.get_instance()
+        acquired = orch.gpu_lock.acquire(blocking=False)
+        if not acquired:
+            active_id = orch.active_gpu_job_id or "active"
+            raise RuntimeError(
+                f"GPU is actively reserved by training job '{active_id}'. "
+                "To prevent VRAM contention on the 6GB RTX 3050, run inference on CPU or wait for training to complete."
+            )
+        try:
+            if orch.active_gpu_job_id is not None:
+                raise RuntimeError(
+                    f"GPU is actively reserved by training job '{orch.active_gpu_job_id}'. "
+                    "To prevent VRAM contention on the 6GB RTX 3050, run inference on CPU or wait for training to complete."
+                )
+            _GPU_LEASE_STATE.depth = 1
+            yield
+        finally:
+            _GPU_LEASE_STATE.depth = 0
+            try:
+                orch.gpu_lock.release()
+            except RuntimeError:
+                pass
+
+    @classmethod
+    def _enforce_hardware_safeguards(cls, device: Any) -> None:
+        """
+        Enforce configured physical free VRAM reserve and GPU thermal limit
+        in both Demo Mode (1024 MB / 75°C) and Standard Mode (2000 MB / 82°C).
+        Fails closed with HTTP 503 if physical VRAM or thermal telemetry cannot be verified.
         CPU-only operation safely bypasses GPU-specific checks.
         """
         settings = get_settings()
-        if not settings.demo_mode:
-            return
-
         torch = get_torch()
         if torch is None:
             return
@@ -267,32 +321,55 @@ class ModelServer:
         if not torch.cuda.is_available():
             return
 
-        # 1. Enforce minimum 1,024 MB free VRAM reserve
+        min_vram_mb = (
+            settings.demo_min_vram_reserve_mb if settings.demo_mode else settings.max_vram_reserve_mb
+        )
+        max_temp_c = (
+            settings.demo_max_temperature_c if settings.demo_mode else settings.thermal_throttle_threshold_c
+        )
+
+        # 1. Enforce minimum physical free VRAM reserve (fail closed on telemetry failure)
         try:
-            free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+            free_bytes, _ = torch.cuda.mem_get_info(device)
             free_mb = free_bytes / (1024 * 1024)
-            if free_mb < settings.demo_min_vram_reserve_mb:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Insufficient GPU VRAM available for safe demo execution. Minimum {settings.demo_min_vram_reserve_mb:.0f} MB free VRAM required, but only {free_mb:.1f} MB is free.",
-                )
         except HTTPException:
             raise
         except Exception as e:
-            logger.warning(f"Could not query CUDA mem_get_info: {e}")
+            logger.error(f"Could not query CUDA mem_get_info: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="GPU physical VRAM telemetry unavailable; cannot verify safe memory reserve.",
+            )
 
-        # 2. Enforce 75°C GPU thermal limit (fail closed if temperature cannot be verified)
+        if free_mb < min_vram_mb:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    f"Insufficient GPU VRAM available for safe execution. Minimum {min_vram_mb:.0f} MB "
+                    f"free VRAM required, but only {free_mb:.1f} MB is free."
+                ),
+            )
+
+        # 2. Enforce GPU thermal limit (fail closed if temperature cannot be verified)
         temp_c = cls._get_gpu_temperature()
         if temp_c is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="GPU thermal telemetry unavailable; cannot verify safe operating temperature in demo mode.",
+                detail="GPU thermal telemetry unavailable; cannot verify safe operating temperature.",
             )
-        if temp_c >= settings.demo_max_temperature_c:
+        if temp_c >= max_temp_c:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"GPU thermal safety threshold exceeded ({temp_c:.1f}°C >= {settings.demo_max_temperature_c:.1f}°C). Inference paused for cooldown.",
+                detail=(
+                    f"GPU thermal safety threshold exceeded ({temp_c:.1f}°C >= {max_temp_c:.1f}°C). "
+                    "Inference paused for cooldown."
+                ),
             )
+
+    @classmethod
+    def _enforce_demo_hardware_safeguards(cls, device: Any) -> None:
+        """Backward-compatible alias for unified hardware safeguards."""
+        cls._enforce_hardware_safeguards(device)
 
     @classmethod
     def load_model(
@@ -325,17 +402,7 @@ class ModelServer:
         else:
             dev = torch.device("cpu")
 
-        # GPU Contention Guard: Prevent inference collision with active training job
-        if dev.type == "cuda":
-            from engine.training.orchestrator import TrainingOrchestrator
-            orch = TrainingOrchestrator.get_instance()
-            if orch.active_gpu_job_id is not None:
-                raise RuntimeError(
-                    f"GPU is actively reserved by training job '{orch.active_gpu_job_id}'. "
-                    "To prevent VRAM contention on the 6GB RTX 3050, run inference on CPU or wait for training to complete."
-                )
-
-        with _SERVING_LOCK:
+        with _SERVING_LOCK, cls._gpu_execution_guard(dev):
             settings = get_settings()
             if settings.demo_mode and not is_owner:
                 # 1. Reject arbitrary checkpoint paths
@@ -638,12 +705,13 @@ class ModelServer:
                     detail="The NEXORA demo GPU is currently serving another request. Concurrency is limited to 1 active inference job. Please retry in a few seconds.",
                 )
             try:
-                torch = get_torch()
-                effective_device_str = device_str or _TRANSFORMER_DEVICE or ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
-                if effective_device_str == "auto":
-                    effective_device_str = _TRANSFORMER_DEVICE if (_TRANSFORMER_DEVICE and _TRANSFORMER_DEVICE != "auto") else ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
-                cls._enforce_demo_hardware_safeguards(torch.device(effective_device_str))
-                return cls._execute_generate(clamped_prompt, clamped_tokens, temperature, top_k, top_p, seed, device_str)
+                with _SERVING_LOCK:
+                    torch = get_torch()
+                    effective_device_str = device_str or _TRANSFORMER_DEVICE or ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
+                    if effective_device_str == "auto":
+                        effective_device_str = _TRANSFORMER_DEVICE if (_TRANSFORMER_DEVICE and _TRANSFORMER_DEVICE != "auto") else ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
+                    cls._enforce_hardware_safeguards(torch.device(effective_device_str))
+                    return cls._execute_generate(clamped_prompt, clamped_tokens, temperature, top_k, top_p, seed, device_str)
             finally:
                 _INFERENCE_LOCK.release()
         else:
@@ -652,11 +720,40 @@ class ModelServer:
                 effective_device_str = device_str or _TRANSFORMER_DEVICE or ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
                 if effective_device_str == "auto":
                     effective_device_str = _TRANSFORMER_DEVICE if (_TRANSFORMER_DEVICE and _TRANSFORMER_DEVICE != "auto") else ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
-                cls._enforce_demo_hardware_safeguards(torch.device(effective_device_str))
+                cls._enforce_hardware_safeguards(torch.device(effective_device_str))
                 return cls._execute_generate(prompt, max_new_tokens, temperature, top_k, top_p, seed, device_str)
 
     @classmethod
     def _execute_generate(
+        cls,
+        prompt: str = "",
+        max_new_tokens: int = 32,
+        temperature: float = 0.8,
+        top_k: Optional[int] = 50,
+        top_p: Optional[float] = 0.95,
+        seed: Optional[int] = 42,
+        device_str: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        torch = get_torch()
+        if torch is None:
+            raise RuntimeError("PyTorch is not available.")
+
+        effective_device_str = device_str or _TRANSFORMER_DEVICE or ("cuda:0" if torch.cuda.is_available() else "cpu")
+        if effective_device_str == "auto":
+            effective_device_str = _TRANSFORMER_DEVICE if (_TRANSFORMER_DEVICE and _TRANSFORMER_DEVICE != "auto") else ("cuda:0" if torch.cuda.is_available() else "cpu")
+        with cls._gpu_execution_guard(torch.device(effective_device_str)):
+            return cls._execute_generate_guarded(
+                prompt=prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                seed=seed,
+                device_str=device_str,
+            )
+
+    @classmethod
+    def _execute_generate_guarded(
         cls,
         prompt: str = "",
         max_new_tokens: int = 32,
@@ -671,17 +768,6 @@ class ModelServer:
         torch = get_torch()
         if torch is None:
             raise RuntimeError("PyTorch is not available.")
-
-        # GPU Contention Guard: Prevent inference collision with active training job
-        effective_device_str = device_str or _TRANSFORMER_DEVICE or ("cuda:0" if torch.cuda.is_available() else "cpu")
-        if str(effective_device_str).startswith("cuda"):
-            from engine.training.orchestrator import TrainingOrchestrator
-            orch = TrainingOrchestrator.get_instance()
-            if orch.active_gpu_job_id is not None:
-                raise RuntimeError(
-                    f"GPU is actively reserved by training job '{orch.active_gpu_job_id}'. "
-                    "To prevent VRAM contention on the 6GB RTX 3050, run inference on CPU or wait for training to complete."
-                )
 
         # If transformer model is not loaded, auto-load NEXORA GPT-86.8M
         if _TRANSFORMER_MODEL is None or not hasattr(_TRANSFORMER_MODEL, "generate"):
@@ -812,12 +898,13 @@ class ModelServer:
                     detail="The NEXORA demo GPU is currently serving another request. Concurrency is limited to 1 active inference job. Please retry in a few seconds.",
                 )
             try:
-                torch = get_torch()
-                effective_dev_str = _VISION_DEVICE or ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
-                if effective_dev_str == "auto":
-                    effective_dev_str = "cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu"
-                cls._enforce_demo_hardware_safeguards(torch.device(effective_dev_str))
-                return cls._execute_predict(sample_index, tensor_data)
+                with _SERVING_LOCK:
+                    torch = get_torch()
+                    effective_dev_str = _VISION_DEVICE or ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
+                    if effective_dev_str == "auto":
+                        effective_dev_str = "cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu"
+                    cls._enforce_hardware_safeguards(torch.device(effective_dev_str))
+                    return cls._execute_predict(sample_index, tensor_data)
             finally:
                 _INFERENCE_LOCK.release()
         else:
@@ -826,11 +913,27 @@ class ModelServer:
                 effective_dev_str = _VISION_DEVICE or ("cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu")
                 if effective_dev_str == "auto":
                     effective_dev_str = "cuda:0" if (torch and torch.cuda.is_available() and settings.device != "cpu") else "cpu"
-                cls._enforce_demo_hardware_safeguards(torch.device(effective_dev_str))
+                cls._enforce_hardware_safeguards(torch.device(effective_dev_str))
                 return cls._execute_predict(sample_index, tensor_data)
 
     @classmethod
     def _execute_predict(
+        cls,
+        sample_index: Optional[int] = None,
+        tensor_data: Optional[List[Any]] = None,
+    ) -> Dict[str, Any]:
+        torch = get_torch()
+        if torch is None:
+            raise RuntimeError("PyTorch is not available.")
+
+        effective_dev_str = _VISION_DEVICE or ("cuda:0" if torch.cuda.is_available() else "cpu")
+        if effective_dev_str == "auto":
+            effective_dev_str = "cuda:0" if torch.cuda.is_available() else "cpu"
+        with cls._gpu_execution_guard(torch.device(effective_dev_str)):
+            return cls._execute_predict_guarded(sample_index=sample_index, tensor_data=tensor_data)
+
+    @classmethod
+    def _execute_predict_guarded(
         cls,
         sample_index: Optional[int] = None,
         tensor_data: Optional[List[Any]] = None,
@@ -848,6 +951,9 @@ class ModelServer:
         device = torch.device(_VISION_DEVICE)
 
         # Prepare input tensor
+        if sample_index is None and tensor_data is None:
+            sample_index = 0
+
         if sample_index is not None:
             from engine.data.cifar10 import load_cifar10_raw
             extracted = PROJECT_ROOT / "data/cifar-10-batches-py"
@@ -881,9 +987,6 @@ class ModelServer:
                 input_tensor = input_tensor.unsqueeze(0)
             metadata = {"source": "custom_tensor"}
             class_names = get_class_names()
-        else:
-            # Default to sample 0
-            return cls.predict(sample_index=0)
 
         # Adapt tensor for flat MLP architectures if needed
         if hasattr(_VISION_MODEL, "input_dim") and input_tensor.ndim > 2:

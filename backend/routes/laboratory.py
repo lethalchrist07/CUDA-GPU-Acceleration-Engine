@@ -173,20 +173,37 @@ def create_comparative_experiment(req: CreateExperimentRequest, request: Request
                 detail=f"Invalid configuration '{cfg}'. Must be one of: Config A, Config B, Config C, Config D.",
             )
 
-    # Concurrency Lock Check
+    # Concurrency Lock Check (non-blocking gpu_lock + active_gpu_job_id, fail-closed)
     from engine.training.orchestrator import TrainingOrchestrator
     try:
         orch = TrainingOrchestrator.get_instance()
+    except Exception as e:
+        logger.error(f"Orchestrator unavailable during laboratory GPU check: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Training orchestrator unavailable; cannot verify GPU availability.",
+        )
+
+    acquired = orch.gpu_lock.acquire(blocking=False)
+    if not acquired:
+        active_id = orch.active_gpu_job_id or "active"
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"GPU is actively reserved by training job '{active_id}'. "
+                   "Cannot launch comparative laboratory experiment while GPU training is active.",
+        )
+    try:
         if orch.active_gpu_job_id is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"GPU is actively reserved by training job '{orch.active_gpu_job_id}'. "
                        "Cannot launch comparative laboratory experiment while GPU training is active.",
             )
-    except Exception as e:
-        if isinstance(e, HTTPException):
-            raise e
-        logger.warning(f"Orchestrator lock check bypassed: {e}")
+    finally:
+        try:
+            orch.gpu_lock.release()
+        except RuntimeError:
+            pass
 
     # Return traceable experiment run specification
     lab_file = PROJECT_ROOT / "results" / "phase13_milestone8_final_performance.json"
@@ -263,16 +280,26 @@ def get_gpu_monitoring_state():
             can_launch_experiment=False,
         )
 
+    from backend.config import get_settings
+    settings = get_settings()
+
     device_name = torch.cuda.get_device_name(0)
     cc = torch.cuda.get_device_capability(0)
     props = torch.cuda.get_device_properties(0)
     vram_total = props.total_memory / (1024 ** 2)
     vram_alloc = torch.cuda.memory_allocated(0) / (1024 ** 2)
     vram_res = torch.cuda.memory_reserved(0) / (1024 ** 2)
-    vram_free = vram_total - vram_res
 
-    # Query NVML or nvidia-smi for temp and utilization
-    temp_c = 0.0
+    vram_telemetry_ok = True
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(0)
+        vram_free = free_bytes / (1024 ** 2)
+    except Exception:
+        vram_telemetry_ok = False
+        vram_free = max(0.0, vram_total - vram_res)
+
+    # Query nvidia-smi for temp and utilization with finite timeout
+    temp_c: Optional[float] = None
     util_pct = 0.0
     try:
         cmd = [
@@ -280,13 +307,18 @@ def get_gpu_monitoring_state():
             "--query-gpu=temperature.gpu,utilization.gpu",
             "--format=csv,noheader,nounits",
         ]
-        out = subprocess.check_output(cmd, encoding="utf-8").strip()
+        out = subprocess.check_output(
+            cmd,
+            encoding="utf-8",
+            timeout=3,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
         parts = [p.strip() for p in out.split(",")]
         if len(parts) >= 2:
             temp_c = float(parts[0])
             util_pct = float(parts[1])
     except Exception:
-        pass
+        temp_c = None
 
     # Check orchestrator lock
     active_job_id = None
@@ -296,14 +328,26 @@ def get_gpu_monitoring_state():
     except Exception:
         pass
 
-    thermal_throttling = temp_c >= 82.0
-    can_launch = (active_job_id is None) and (not thermal_throttling) and (vram_free >= 2000.0)
+    thermal_limit = (
+        settings.demo_max_temperature_c if settings.demo_mode else settings.thermal_throttle_threshold_c
+    )
+    vram_reserve_limit = (
+        settings.demo_min_vram_reserve_mb if settings.demo_mode else settings.max_vram_reserve_mb
+    )
+    thermal_throttling = (temp_c is not None) and (temp_c >= thermal_limit)
+    telemetry_ok = vram_telemetry_ok and (temp_c is not None)
+    can_launch = (
+        telemetry_ok
+        and (active_job_id is None)
+        and (not thermal_throttling)
+        and (vram_free >= vram_reserve_limit)
+    )
 
     return GPUMonitoringState(
         device_name=device_name,
         compute_capability=f"{cc[0]}.{cc[1]}",
         sm_count=props.multi_processor_count,
-        temperature_celsius=temp_c,
+        temperature_celsius=0.0 if temp_c is None else temp_c,
         gpu_utilization_pct=util_pct,
         vram_total_mb=round(vram_total, 2),
         vram_allocated_mb=round(vram_alloc, 2),
