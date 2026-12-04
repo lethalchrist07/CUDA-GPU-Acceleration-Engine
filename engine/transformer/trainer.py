@@ -293,18 +293,52 @@ class TransformerTrainer:
             min_lr_ratio=min_ratio,
         )
 
+        start_epoch = 1
+        resume_batch_idx = 0
+        best_val_loss = float("inf")
+        best_checkpoint_path: Optional[str] = None
+        self.best_val_loss = float("inf")
+
         if resume_from:
-            self.load_checkpoint(
+            resumed_state = self.load_checkpoint(
                 filepath=resume_from,
                 expected_dataset_fingerprint=self.config.dataset_fingerprint,
                 allow_dataset_transition=allow_dataset_transition,
             )
+            resumed_epoch = int(resumed_state.get("epoch", 0) or 0)
+            resumed_metrics = resumed_state.get("metrics", {}) or {}
+            best_val_loss = self.best_val_loss
+
+            existing_best = self.checkpoint_dir / "best_model.pt"
+            if existing_best.is_file() and best_val_loss < float("inf"):
+                best_checkpoint_path = str(existing_best)
+
+            if "is_epoch_end" in resumed_metrics:
+                if resumed_metrics["is_epoch_end"]:
+                    start_epoch = resumed_epoch + 1
+                    resume_batch_idx = 0
+                elif "batch_idx" in resumed_metrics:
+                    start_epoch = max(1, resumed_epoch)
+                    resume_batch_idx = max(0, int(resumed_metrics["batch_idx"]))
+                else:
+                    start_epoch = max(1, resumed_epoch + 1)
+                    resume_batch_idx = 0
+            elif self.microbatches_processed > 0 and num_batches_per_epoch > 0:
+                rem = self.microbatches_processed % num_batches_per_epoch
+                if rem == 0:
+                    start_epoch = max(1, resumed_epoch + 1)
+                    resume_batch_idx = 0
+                else:
+                    start_epoch = max(1, resumed_epoch)
+                    resume_batch_idx = rem
+            else:
+                start_epoch = max(1, resumed_epoch + 1)
+                resume_batch_idx = 0
 
         start_tokens = self.total_tokens_processed
         start_time = time.perf_counter()
-        best_val_loss = float("inf")
-        best_checkpoint_path: Optional[str] = None
         step_records: List[Dict[str, Any]] = []
+        last_epoch = max(0, start_epoch - 1)
 
         if self.is_cuda:
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -313,15 +347,18 @@ class TransformerTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         is_interrupted = False
 
-        for epoch in range(1, target_epochs + 1):
+        for epoch in range(start_epoch, target_epochs + 1):
             if is_interrupted or (max_steps and self.global_step >= max_steps):
                 break
 
+            last_epoch = epoch
             self.model.train()
             running_loss = 0.0
             microbatch_in_accum = 0
 
             for batch_idx, (x, y) in enumerate(self.train_loader, start=1):
+                if epoch == start_epoch and resume_batch_idx > 0 and batch_idx <= resume_batch_idx:
+                    continue
                 if self.is_cancelled():
                     is_interrupted = True
                     break
@@ -414,12 +451,19 @@ class TransformerTrainer:
                         self.model.train()
                         if v_loss < best_val_loss:
                             best_val_loss = v_loss
+                            self.best_val_loss = v_loss
                             ckpt_file = self.checkpoint_dir / "best_model.pt"
                             self.save_checkpoint(
                                 ckpt_file,
                                 step=self.global_step,
                                 epoch=epoch,
-                                metrics={"val_loss": v_loss, "val_perplexity": v_ppl},
+                                metrics={
+                                    "val_loss": v_loss,
+                                    "val_perplexity": v_ppl,
+                                    "best_val_loss": best_val_loss,
+                                    "batch_idx": batch_idx,
+                                    "is_epoch_end": is_last_batch_in_epoch,
+                                },
                             )
                             best_checkpoint_path = str(ckpt_file)
                             checkpoint_status = "saved"
@@ -431,7 +475,14 @@ class TransformerTrainer:
                             periodic_ckpt,
                             step=self.global_step,
                             epoch=epoch,
-                            metrics={"val_loss": latest_val_loss, "val_perplexity": latest_val_ppl, "train_loss": avg_step_loss},
+                            metrics={
+                                "val_loss": latest_val_loss,
+                                "val_perplexity": latest_val_ppl,
+                                "train_loss": avg_step_loss,
+                                "best_val_loss": best_val_loss,
+                                "batch_idx": batch_idx,
+                                "is_epoch_end": is_last_batch_in_epoch,
+                            },
                         )
                         checkpoint_status = "saved"
 
@@ -490,11 +541,19 @@ class TransformerTrainer:
         # Save final checkpoint if completed
         final_ckpt_file = self.checkpoint_dir / "final_model.pt"
         if not is_interrupted:
+            if final_val_loss < best_val_loss:
+                best_val_loss = final_val_loss
+                self.best_val_loss = final_val_loss
             self.save_checkpoint(
                 final_ckpt_file,
                 step=self.global_step,
-                epoch=epoch if 'epoch' in locals() else 1,
-                metrics={"final_val_loss": final_val_loss, "final_val_perplexity": final_val_ppl},
+                epoch=last_epoch if last_epoch > 0 else 1,
+                metrics={
+                    "final_val_loss": final_val_loss,
+                    "final_val_perplexity": final_val_ppl,
+                    "best_val_loss": best_val_loss,
+                    "is_epoch_end": True,
+                },
             )
 
         additional_tokens = self.total_tokens_processed - start_tokens
@@ -506,7 +565,7 @@ class TransformerTrainer:
             "global_steps": self.global_step,
             "optimizer_steps_completed": self.global_step,
             "microbatches_processed": self.microbatches_processed,
-            "total_epochs": epoch if 'epoch' in locals() else 1,
+            "total_epochs": last_epoch if last_epoch > 0 else 1,
             "total_tokens_processed": self.total_tokens_processed,
             "additional_tokens_processed": additional_tokens,
             "total_val_tokens_evaluated": self.total_val_tokens_evaluated,
@@ -538,11 +597,12 @@ class TransformerTrainer:
         Guarantees atomic file write, RNG preservation, and protected baseline defense.
         """
         save_path = Path(filepath)
-        extra_metrics = metrics or {}
+        extra_metrics = dict(metrics) if metrics else {}
         extra_metrics.update({
             "step": step,
             "total_tokens": self.total_tokens_processed,
             "microbatches_processed": self.microbatches_processed,
+            "microbatch_in_accum": 0,
         })
 
         meta = metadata or {}
@@ -608,8 +668,22 @@ class TransformerTrainer:
                     f"Checkpoint trained on {saved_fingerprint[:16]}..., but current dataset is {expected_dataset_fingerprint[:16]}..."
                 )
 
-        metrics = state.get("metrics", {})
+        metrics = state.get("metrics", {}) or {}
+        if metrics.get("microbatch_in_accum", 0) != 0:
+            raise ValueError(
+                f"Cannot resume from mid-accumulation checkpoint (microbatch_in_accum={metrics.get('microbatch_in_accum')}). "
+                "Checkpoints must be saved at an optimizer step boundary."
+            )
+
         self.global_step = metrics.get("step", 0)
         self.total_tokens_processed = metrics.get("total_tokens", 0)
         self.microbatches_processed = metrics.get("microbatches_processed", 0)
+
+        restored_best = metrics.get("best_val_loss")
+        if restored_best is None:
+            for key in ("val_loss", "final_val_loss"):
+                if metrics.get(key) is not None:
+                    restored_best = metrics[key]
+                    break
+        self.best_val_loss = float(restored_best) if restored_best is not None else float("inf")
         return state
