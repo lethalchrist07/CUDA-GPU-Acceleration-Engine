@@ -278,6 +278,64 @@ class TestFusedBiasActivationAutograd:
         torch.testing.assert_close(x_ck.grad, x_ref.grad, atol=tol, rtol=tol)
         torch.testing.assert_close(bias_ck.grad, bias_ref.grad, atol=tol, rtol=tol)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("activation", ["none", "relu", "gelu"])
+    def test_fused_bias_activation_bias_only_grad(self, dtype, activation):
+        """Regression test for need_x=False, need_bias=True across activations."""
+        rows, cols = 32, 64
+        x_base = torch.randn(rows, cols, dtype=dtype, device="cuda")
+        bias_ref = torch.randn(cols, dtype=dtype, device="cuda", requires_grad=True)
+
+        # Keep x + bias away from nondifferentiable ReLU boundary at 0
+        with torch.no_grad():
+            z = x_base + bias_ref
+            near_zero = z.abs() < 0.25
+            x_base[near_zero] += torch.where(z[near_zero] >= 0, 0.5, -0.5).to(dtype)
+
+        x_ref = x_base.detach().clone().requires_grad_(False)
+        x_ck = x_base.detach().clone().requires_grad_(False)
+        bias_ck = bias_ref.detach().clone().requires_grad_(True)
+
+        sum_ref = x_ref + bias_ref
+        if activation == "relu":
+            out_ref = F.relu(sum_ref)
+        elif activation == "gelu":
+            out_ref = F.gelu(sum_ref, approximate="tanh")
+        else:
+            out_ref = sum_ref
+
+        out_ck = ck_auto.fused_bias_activation(x_ck, bias_ck, activation)
+        grad_out = torch.randn_like(out_ref)
+        out_ref.backward(grad_out)
+        out_ck.backward(grad_out)
+
+        tol = 1e-3 if dtype == torch.float32 else (2e-2 if dtype == torch.float16 else 4e-2)
+        torch.testing.assert_close(out_ck, out_ref, atol=tol, rtol=tol)
+        assert x_ck.grad is None
+        torch.testing.assert_close(bias_ck.grad, bias_ref.grad, atol=tol, rtol=tol)
+
+        # Also test direct extension call with explicit need_x=False, need_bias=True
+        mod = ck.get_cuda_module() if hasattr(ck, "get_cuda_module") else ck_auto._get_module()
+        grad_x_raw, grad_bias_raw = mod.fused_bias_activation_backward(
+            grad_out.contiguous(), x_ck.contiguous(), bias_ck.detach().contiguous(), activation, False, True
+        )
+        assert grad_x_raw is None or grad_x_raw.numel() == 0
+        torch.testing.assert_close(grad_bias_raw, bias_ref.grad, atol=tol, rtol=tol)
+
+    @pytest.mark.parametrize("activation", ["none", "relu", "gelu"])
+    def test_fused_bias_activation_neither_grad(self, activation):
+        """Verify need_x=False, need_bias=False executes cleanly without writing gradients."""
+        x = torch.randn(16, 32, dtype=torch.float32, device="cuda")
+        bias = torch.randn(32, dtype=torch.float32, device="cuda")
+        grad_out = torch.randn(16, 32, dtype=torch.float32, device="cuda")
+
+        mod = ck.get_cuda_module() if hasattr(ck, "get_cuda_module") else ck_auto._get_module()
+        grad_x_raw, grad_bias_raw = mod.fused_bias_activation_backward(
+            grad_out, x, bias, activation, False, False
+        )
+        assert grad_x_raw is None or grad_x_raw.numel() == 0
+        assert grad_bias_raw is None or grad_bias_raw.numel() == 0
+
 
 # =========================================================================
 # 8. Matrix Multiplication Backward Tests (Tiled SGEMM & Ampere WMMA)

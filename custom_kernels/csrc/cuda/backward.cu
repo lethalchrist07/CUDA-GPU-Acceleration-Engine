@@ -261,6 +261,22 @@ __global__ void fused_add_relu_backward_kernel(
 // 7. Fused Bias + Activation Backward Kernels
 // =========================================================================
 
+__device__ __forceinline__ float fused_bias_act_bwd_scalar(
+    float x_f, float b_f, float dout_f, int act_type
+) {
+    if (act_type == 0) { // None / linear
+        return dout_f;
+    }
+    float z = x_f + b_f;
+    if (act_type == 1) { // ReLU
+        return (z > 0.0f) ? dout_f : 0.0f;
+    }
+    if (act_type == 2) { // GELU
+        return gelu_tanh_bwd_scalar(z, dout_f);
+    }
+    return 0.0f;
+}
+
 template <typename T>
 __global__ void fused_bias_act_backward_dx_kernel(
     const T* __restrict__ grad_out,
@@ -291,16 +307,7 @@ __global__ void fused_bias_act_backward_dx_kernel(
             dout_f = __bfloat162float(grad_out[idx]);
         }
 
-        float z = x_f + b_f;
-        float dx_f = 0.0f;
-
-        if (act_type == 0) { // None / linear
-            dx_f = dout_f;
-        } else if (act_type == 1) { // ReLU
-            dx_f = (z > 0.0f) ? dout_f : 0.0f;
-        } else if (act_type == 2) { // GELU
-            dx_f = gelu_tanh_bwd_scalar(z, dout_f);
-        }
+        float dx_f = fused_bias_act_bwd_scalar(x_f, b_f, dout_f, act_type);
 
         if constexpr (std::is_same_v<T, float>) {
             grad_x[idx] = dx_f;
@@ -340,6 +347,86 @@ __global__ void column_reduce_bias_kernel(
             grad_bias[col] = __float2half(sum);
         } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
             grad_bias[col] = __float2bfloat16(sum);
+        }
+    }
+}
+
+// Fused d_bias reduction when need_x == false (applies activation derivative without temporary buffer)
+template <typename T>
+__global__ void fused_bias_act_backward_dbias_kernel(
+    const T* __restrict__ grad_out,
+    const T* __restrict__ x,
+    const T* __restrict__ bias,
+    T* __restrict__ grad_bias,
+    int M,
+    int N,
+    int act_type
+) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < N) {
+        float b_f;
+        if constexpr (std::is_same_v<T, float>) {
+            b_f = bias[col];
+        } else if constexpr (std::is_same_v<T, half>) {
+            b_f = __half2float(bias[col]);
+        } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+            b_f = __bfloat162float(bias[col]);
+        }
+
+        float sum = 0.0f;
+        for (int row = 0; row < M; ++row) {
+            int idx = row * N + col;
+            float x_f, dout_f;
+            if constexpr (std::is_same_v<T, float>) {
+                x_f = x[idx];
+                dout_f = grad_out[idx];
+            } else if constexpr (std::is_same_v<T, half>) {
+                x_f = __half2float(x[idx]);
+                dout_f = __half2float(grad_out[idx]);
+            } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+                x_f = __bfloat162float(x[idx]);
+                dout_f = __bfloat162float(grad_out[idx]);
+            }
+            sum += fused_bias_act_bwd_scalar(x_f, b_f, dout_f, act_type);
+        }
+
+        if constexpr (std::is_same_v<T, float>) {
+            grad_bias[col] = sum;
+        } else if constexpr (std::is_same_v<T, half>) {
+            grad_bias[col] = __float2half(sum);
+        } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+            grad_bias[col] = __float2bfloat16(sum);
+        }
+    }
+}
+
+template <typename T>
+void launch_fused_bias_activation_backward_impl(
+    const T* grad_out, const T* x, const T* bias, T* grad_x, T* grad_bias,
+    int M, int N, int act_type, bool need_x, bool need_bias, cudaStream_t stream
+) {
+    if (M == 0 || N == 0) return;
+
+    if (need_x) {
+        int total = M * N;
+        int threads = 256;
+        int blocks = (total + threads - 1) / threads;
+        fused_bias_act_backward_dx_kernel<T><<<blocks, threads, 0, stream>>>(
+            grad_out, x, bias, grad_x, M, N, act_type
+        );
+    }
+    if (need_bias) {
+        int col_threads = 256;
+        int col_blocks = (N + col_threads - 1) / col_threads;
+        if (need_x) {
+            // grad_x already contains the pre-activation gradient dZ
+            column_reduce_bias_kernel<T><<<col_blocks, col_threads, 0, stream>>>(
+                grad_x, grad_bias, M, N
+            );
+        } else {
+            fused_bias_act_backward_dbias_kernel<T><<<col_blocks, col_threads, 0, stream>>>(
+                grad_out, x, bias, grad_bias, M, N, act_type
+            );
         }
     }
 }
@@ -543,49 +630,18 @@ void launch_fused_bias_activation_backward(
     const float* grad_out, const float* x, const float* bias, float* grad_x, float* grad_bias,
     int M, int N, int act_type, bool need_x, bool need_bias, cudaStream_t stream
 ) {
-    if (M == 0 || N == 0) return;
-    int total = M * N;
-    int threads = 256;
-    int blocks = (total + threads - 1) / threads;
-
-    if (need_x) {
-        fused_bias_act_backward_dx_kernel<float><<<blocks, threads, 0, stream>>>(
-            grad_out, x, bias, grad_x, M, N, act_type
-        );
-    }
-    if (need_bias) {
-        // Reduce across rows M for each of the N columns
-        int col_threads = 256;
-        int col_blocks = (N + col_threads - 1) / col_threads;
-        const float* src = need_x ? grad_x : grad_out; // if need_x, grad_x has pre-activation gradient dZ
-        column_reduce_bias_kernel<float><<<col_blocks, col_threads, 0, stream>>>(
-            src, grad_bias, M, N
-        );
-    }
+    launch_fused_bias_activation_backward_impl<float>(
+        grad_out, x, bias, grad_x, grad_bias, M, N, act_type, need_x, need_bias, stream
+    );
 }
 
 void launch_fused_bias_activation_backward_fp16(
     const half* grad_out, const half* x, const half* bias, half* grad_x, half* grad_bias,
     int M, int N, int act_type, bool need_x, bool need_bias, cudaStream_t stream
 ) {
-    if (M == 0 || N == 0) return;
-    int total = M * N;
-    int threads = 256;
-    int blocks = (total + threads - 1) / threads;
-
-    if (need_x) {
-        fused_bias_act_backward_dx_kernel<half><<<blocks, threads, 0, stream>>>(
-            grad_out, x, bias, grad_x, M, N, act_type
-        );
-    }
-    if (need_bias) {
-        int col_threads = 256;
-        int col_blocks = (N + col_threads - 1) / col_threads;
-        const half* src = need_x ? grad_x : grad_out;
-        column_reduce_bias_kernel<half><<<col_blocks, col_threads, 0, stream>>>(
-            src, grad_bias, M, N
-        );
-    }
+    launch_fused_bias_activation_backward_impl<half>(
+        grad_out, x, bias, grad_x, grad_bias, M, N, act_type, need_x, need_bias, stream
+    );
 }
 
 void launch_fused_bias_activation_backward_bf16(
@@ -593,22 +649,7 @@ void launch_fused_bias_activation_backward_bf16(
     __nv_bfloat16* grad_x, __nv_bfloat16* grad_bias,
     int M, int N, int act_type, bool need_x, bool need_bias, cudaStream_t stream
 ) {
-    if (M == 0 || N == 0) return;
-    int total = M * N;
-    int threads = 256;
-    int blocks = (total + threads - 1) / threads;
-
-    if (need_x) {
-        fused_bias_act_backward_dx_kernel<__nv_bfloat16><<<blocks, threads, 0, stream>>>(
-            grad_out, x, bias, grad_x, M, N, act_type
-        );
-    }
-    if (need_bias) {
-        int col_threads = 256;
-        int col_blocks = (N + col_threads - 1) / col_threads;
-        const __nv_bfloat16* src = need_x ? grad_x : grad_out;
-        column_reduce_bias_kernel<__nv_bfloat16><<<col_blocks, col_threads, 0, stream>>>(
-            src, grad_bias, M, N
-        );
-    }
+    launch_fused_bias_activation_backward_impl<__nv_bfloat16>(
+        grad_out, x, bias, grad_x, grad_bias, M, N, act_type, need_x, need_bias, stream
+    );
 }
