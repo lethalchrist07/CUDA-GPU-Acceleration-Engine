@@ -11,7 +11,7 @@
 [![Code License: MIT](https://img.shields.io/badge/Code%20License-MIT-blue.svg)](LICENSE)
 [![Weights License: CC BY 4.0](https://img.shields.io/badge/Model%20Weights-CC%20BY%204.0-lightgrey.svg)](MODEL_CARD.md)
 
-**NEXORA** (`v1.2.0`) is an end-to-end GPU acceleration engine, adaptive deep-learning training orchestrator, and real-time hardware observability platform engineered for **NVIDIA Ampere (SM 8.0+ / SM 8.6)** GPUs. It pairs bare-metal CUDA C++ kernels—tiled shared-memory GEMM, sub-warp FP16 WMMA Tensor Core intrinsics, and fused Bias+GELU epilogues—with a custom PyTorch autograd bridge, a single-server FastAPI backend hardened for public demonstrations, and a React 18 TypeScript observability dashboard.
+**NEXORA** (`v1.2.0`) is an end-to-end GPU acceleration engine, adaptive deep-learning training orchestrator, and real-time hardware observability platform engineered for **NVIDIA Ampere (SM 8.0+ / SM 8.6)** GPUs. It pairs bare-metal CUDA C++ kernels—tiled shared-memory GEMM, warp-level FP16 WMMA Tensor Core intrinsics, and fused Bias+GELU epilogues—with a custom PyTorch autograd bridge, a single-server FastAPI backend hardened for public demonstrations, and a React 18 TypeScript observability dashboard.
 
 ---
 
@@ -43,8 +43,8 @@ Modern GPU engineering requires connecting low-level kernel efficiency with safe
 ## 3. Key Implemented Features
 
 - **Bare-Metal CUDA & Tensor Core Kernels:**
-  - **$16 \times 16$ & $32 \times 32$ Shared-Memory Tiled GEMM:** Block tiling in on-chip SRAM with `__syncthreads()` synchronization, reaching up to **$116.75\times$ kernel speedup** over CPU baseline.
-  - **FP16 WMMA Tensor Core Acceleration:** Hardware-accelerated matrix multiply-accumulate warp intrinsics (`matmul_wmma`) with validated FP16 autograd backward support.
+  - **Shared-Memory Tiled FP32 SGEMM:** Block tiling in on-chip SRAM with `__syncthreads()` synchronization—separating the standalone $16 \times 16$ C++ benchmark kernel (`src/matmul.cu`, $2048 \times 2048$ in `23.05 ms`, `745.39 GFLOPS`, **`116.75×` kernel speedup** and **`89.91×` end-to-end speedup** vs. a single-threaded C++ CPU baseline) from the separate $32 \times 32$ tiled SGEMM kernel (`custom_kernels/csrc/cuda/matmul_tiled.cu`) bound to the PyTorch C++/CUDA extension.
+  - **FP16 WMMA Tensor Core Acceleration & Autograd:** Warp-level `nvcuda::wmma` $16 \times 16 \times 16$ matrix multiply-accumulate operations with FP32 register accumulation (`custom_kernels/csrc/cuda/matmul_wmma.cu`), achieving up to **`4.854 TFLOPS`** at $1024 \times 1024$ (measured separately from PyTorch AMP/cuBLAS). Exposes forward-only `custom_kernels.matmul_wmma` separately from the PyTorch `torch.autograd.Function` wrapper `custom_kernels.autograd.matmul_wmma` ([custom_kernels/autograd.py](custom_kernels/autograd.py)), whose backward pass computes input gradients (`dL/dA = grad_output @ B^T`, `dL/dB = A^T @ grad_output`) using two WMMA operations.
   - **Fused Bias + GELU Epilogue:** Single-pass global memory write eliminating intermediate activation round-trips (`44.49 ms` step time and `489.83 MB` peak VRAM in Config C).
 - **Adaptive Execution Engine:** Automatically selects cuBLASLt epilogue-fused execution during training backward passes and custom CUDA / native SDPA kernels for inference.
 - **AI Training Studio & Model Registry:** Tracks 7 architectures (`transformer_1m`, `transformer_25m`, `transformer_50m`, `transformer_100m`, `resnet18`, `cifar10_mlp`, `baseline_mlp`) backed by SQLite (`data/training_jobs.db`), atomic `.pt` checkpoint serialization, and truthful training-completeness flags (`is_partially_trained`).
@@ -130,7 +130,9 @@ All measurements below are recorded from synchronized runs on **NVIDIA GeForce R
 | | GPU Native cuBLAS (FP32) | 13.163 ms | 1.31 | 24.9x | 1.0x |
 | | GPU Native AMP (FP16) | **1.920 ms** | **8.95** | **170.4x** | **6.86x** |
 
-Additionally, the standalone $16 \times 16$ / $32 \times 32$ tiled shared-memory CUDA GEMM kernel achieved up to **$116.75\times$ kernel speedup** over the CPU reference baseline.
+Separately from the PyTorch AMP/cuBLAS table above:
+- **Standalone $16 \times 16$ C++ FP32 Tiled SGEMM (`src/matmul.cu`):** Achieved `23.05 ms` kernel latency, `745.39 GFLOPS`, **`116.75×` kernel speedup**, and **`89.91×` end-to-end speedup** at $2048 \times 2048$ against the single-threaded C++ CPU baseline (distinct from the separate $32 \times 32$ tiled SGEMM kernel bound to the PyTorch extension).
+- **Custom Warp-Level FP16 WMMA (`custom_kernels/csrc/cuda/matmul_wmma.cu`):** Achieved up to **`4.854 TFLOPS`** (`0.442 ms`) at $1024 \times 1024$ using `nvcuda::wmma` $16 \times 16 \times 16$ operations with FP32 register accumulation (measured independently from PyTorch cuBLAS `13.797 TFLOPS` at $1024 \times 1024$; custom WMMA outperforms PyTorch FP16 cuBLAS by `1.43×–1.79×` on smaller $128 \times 128$ and $256 \times 256$ matrices).
 
 ### Matched 4-Way Comparative Training Laboratory (Configs A–D)
 
@@ -206,6 +208,17 @@ pip install -r requirements.txt
 
 # 4. Install frontend dependencies from the pinned lockfile
 npm --prefix frontend ci
+```
+
+> [!NOTE]
+> **Native CUDA Extension Compilation & Fallback Detection:** `custom_kernels` lazily JIT-compiles the C++/CUDA extension (`custom_kernels_cuda`) on first use via `torch.utils.cpp_extension.load` ([custom_kernels/loader.py](custom_kernels/loader.py)), automatically discovering the CUDA Toolkit and MSVC toolset and falling back cleanly to `FallbackCUDAKernelModule` when compilers or GPUs are absent. Python `3.12+` virtual environments may require explicitly installing `setuptools` before native extension compilation (`ninja` is optional; clean-clone verification compiled successfully via `setuptools` without `ninja`).
+
+```powershell
+# Inspect native backend status
+.\.venv\Scripts\python.exe -c "import custom_kernels; print(custom_kernels.get_backend_status())"
+
+# Run focused FP32 and WMMA autograd tests
+.\.venv\Scripts\python.exe -m pytest tests/test_stage2_backward.py::TestMatmulAutograd -v
 ```
 
 ### B. One-Click Platform Launchers
@@ -303,9 +316,16 @@ Thermal Safety Boundary:            SAFE (Peak 59.09 C vs 75 C warning / 83 C cu
 - **Consolidated Security, API, Auth & Launcher Regression (`pytest`):** **`173 passed, 0 failed, 0 skipped`** across 12 suites (`test_session_auth_and_csrf.py`, `test_host_and_proxy_hardening.py`, `test_demo_mode_security.py`, `test_asgi_rate_limit_remediation.py`, `test_stage9d_rate_limiter_concurrency.py`, `test_stage8h_owner_mode.py`, `test_stage7c_acceptance.py`, `test_stage8d_remediation.py`, `test_stage8f_connectivity.py`, `test_stage8g_ngrok.py`, `test_single_server_deployment.py`, `test_stage30b_security_remediation.py`).
 - **Frontend Build & Static Verification:** `tsc --noEmit` (`exit 0`), `vite build` (`2,232` modules built cleanly), `robots.txt` (`text/plain`), and `sitemap.xml` (`text/xml`) verified in local FastAPI `TestClient` (`68 passed`).
 - **Docker Container Build & Runtime Check (WSL Docker Engine 29.10.1):** Multi-stage build succeeded cleanly (`frontend-builder` + `torch-2.6.0+cpu`), verified running as non-root `nexora` (`uid=1000`), `GET /api/health` (`200`), fail-closed login (`503`), anonymous `403` guards, and graceful `exec uvicorn` `SIGTERM` shutdown with exit code `0` (`1.81s`).
+- **Clean-Clone Native CUDA & WMMA Autograd Verification:** Verified on a fresh GitHub `main` clone (`ae68803`, Python `3.11.9`, `PyTorch 2.6.0+cu124`, CUDA `13.4`, MSVC `14.38.33130`, RTX 3050 6GB `sm_86`) compiling `custom_kernels_cuda` with `is_native=True`, `is_fallback=False`, and **`11/11` passed** in `tests/test_stage2_backward.py::TestMatmulAutograd` (5 FP32 + all 6 WMMA FP16 gradient tests).
 - **Live Render Verification:** Verified `https://nexora-gpu-acceleration-engine.onrender.com/` (`200`, Google HTML tag verified in Search Console), `/robots.txt` (`200 text/plain`), `/sitemap.xml` (`200 text/xml`, submitted with `Status: Success`), and `/api/health` (`200`).
 
 ```powershell
+# Inspect native backend status
+.\.venv\Scripts\python.exe -c "import custom_kernels; print(custom_kernels.get_backend_status())"
+
+# Run focused FP32 and WMMA autograd tests
+.\.venv\Scripts\python.exe -m pytest tests/test_stage2_backward.py::TestMatmulAutograd -v
+
 # Run core security, auth, deployment & launcher tests
 .\.venv\Scripts\python.exe -m pytest tests/test_session_auth_and_csrf.py tests/test_demo_mode_security.py tests/test_single_server_deployment.py tests/test_stage30b_security_remediation.py -v
 

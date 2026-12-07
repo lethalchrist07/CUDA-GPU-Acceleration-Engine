@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Historical Status Clarification (2026-12-07):** The text below preserves the pre-Stage-1 blocked preflight snapshot as originally recorded. Process-local toolchain isolation and portable discovery (`custom_kernels/loader.py`), native PyTorch extension compilation (`custom_kernels_cuda`), forward/backward `torch.autograd.Function` integration (`PHASE10_STAGE2_MILESTONE3_REPORT.md`), and clean-clone verification on GitHub `main` (`is_native=True`, `is_fallback=False`, `11/11` `TestMatmulAutograd` passing) were subsequently implemented and verified.
+
 # Phase 10 PyTorch integration report
 
 Status: BLOCKED in preflight. PyTorch 2.6.0+cu124 operates on the RTX 3050, but

@@ -2,7 +2,7 @@
 ## Advanced CUDA Performance Optimization, Adaptive Kernel Selection, Training Reliability & Production Engineering Certification
 
 **Project:** CUDA GPU Acceleration Engine  
-**Hardware Target:** NVIDIA GeForce RTX 3050 6GB Laptop GPU (Ampere SM 8.6, 20 SMs, 2,048 CUDA Cores, 6,143.5 MiB VRAM)  
+**Hardware Target:** NVIDIA GeForce RTX 3050 6GB Laptop GPU (Ampere SM 8.6, 20 SMs, 2,560 CUDA Cores, 80 Tensor Cores, 6,143.5 MiB VRAM)  
 **Host System:** Intel Core i5-13450HX, 16.0 GB Host RAM, Windows 11 Home (Build 26100)  
 **Toolchain:** PyTorch 2.6.0+cu124, CUDA Toolkit 12.4.1, MSVC 19.38 (Visual Studio 2022), Python 3.11.9  
 **Execution Date:** November 02, 2026  
@@ -41,7 +41,7 @@ An audit of the host environment, CUDA runtime, custom kernels, and protected mo
 |---|---|
 | **GPU** | NVIDIA GeForce RTX 3050 6GB Laptop GPU |
 | **Compute Capability** | Ampere SM 8.6 (Major: 8, Minor: 6) |
-| **Streaming Multiprocessors (SMs)** | 20 SMs (2,048 CUDA Cores, 64 3rd-Gen Tensor Cores) |
+| **Streaming Multiprocessors (SMs)** | 20 SMs (2,560 CUDA Cores, 80 3rd-Gen Tensor Cores) |
 | **VRAM Capacity** | 6,143.5 MiB Total (5,455.0 MiB Free at rest) |
 | **Memory Bus Width** | 96-bit GDDR6 @ 14 Gbps ($168.0\text{ GB/s}$ Theoretical Peak) |
 | **Host CPU** | Intel Core i5-13450HX (10 Cores, 16 Threads) |

@@ -70,7 +70,8 @@ $$\text{Arithmetic Intensity} = \frac{\text{Floating Point Operations (FLOPs)}}{
 ### 2.3 Realistic Performance Expectations Against cuBLAS
 
 In Stage 1, our basic shared-memory SGEMM achieved $0.569\text{ TFLOPS}$ ($0.16\times$ cuBLAS). For Stage 2 Tensor Core GEMM, we maintain honest benchmarking integrity:
-- **What Custom WMMA Achieves:** Using `nvcuda::wmma` with $16 \times 16 \times 16$ fragments, custom WMMA achieves **8 to 15 TFLOPS** on the RTX 3050 Laptop GPU, delivering an immediate **$15\times$ to $25\times$ speedup over Stage 1 classical tiled SGEMM**.
+- **Pre-Implementation Design Target (Custom WMMA):** Using `nvcuda::wmma` with $16 \times 16 \times 16$ fragments, this pre-implementation plan targeted **8 to 15 TFLOPS** on the RTX 3050 Laptop GPU (**$15\times$ to $25\times$ speedup over Stage 1 classical tiled SGEMM**).
+  > *Historical Clarification (2026-12-07):* The 8–15 TFLOPS / 15×–25× figures above are pre-implementation design targets, not measured results. As later measured and reported in [`PHASE10_STAGE2_MILESTONE2_REPORT.md`](../PHASE10_STAGE2_MILESTONE2_REPORT.md), the implemented custom WMMA kernel achieved up to **4.854 TFLOPS** (`0.4424 ms`, **$7.14\times$ speedup** vs. Stage 1 SGEMM at $1024 \times 1024$).
 - **Why Highly Tuned cuBLAS Still Leads:** cuBLAS uses multi-stage asynchronous global-to-shared copy pipelines (`cp.async` introduced in Ampere), register-level double-buffering, bank-conflict-free shared memory swizzling, and heuristic tile selection tailored to each matrix aspect ratio. Our custom WMMA kernel represents a transparent, readable, high-performance implementation that demonstrates mastery of Tensor Core programming without fabricating claims of beating closed-source, vendor-tuned libraries.
 
 ---
@@ -369,7 +370,7 @@ The implementation is structured into 5 strictly sequential, validated milestone
 Stage 2 will be deemed complete and eligible for release gate approval only when all of the following criteria are met:
 1. **Unit Tests:** 100% pass rate across Stage 1 (`test_custom_kernels.py`) and all new Stage 2 test suites (`test_stage2_precision.py`, `test_stage2_wmma.py`, `test_stage2_autograd.py`, `test_stage2_resnet.py`).
 2. **Autograd Mathematical Validation:** `torch.autograd.gradcheck` passes on all backward operators without numerical divergence.
-3. **Tensor Core Speedup:** Custom WMMA achieves measurable multi-TFLOPS performance ($\ge 8\text{ TFLOPS}$ on $1024^3$) on the RTX 3050 Laptop GPU, representing a $\ge 15\times$ speedup over Stage 1 classical SGEMM.
+3. **Tensor Core Speedup (Pre-Implementation Target):** Target multi-TFLOPS performance ($\ge 8\text{ TFLOPS}$ on $1024^3$) on the RTX 3050 Laptop GPU, representing a $\ge 15\times$ speedup over Stage 1 classical SGEMM *(historical pre-implementation target; empirical Milestone 2 peak measured at 4.854 TFLOPS / $7.14\times$ at $1024 \times 1024$)*.
 4. **ResNet-18 Parity:** Accelerated inference on `checkpoints/resnet18_cifar10/best_model.pt` produces identical classification logits within `atol=1e-4` of native PyTorch ResNet-18.
 5. **Zero Regressions:** Backend and engine pytest suites (57 passed), Phase 2 manifest preservation (17/17 SHA-256 match), and native binary regression (`bin/benchmark_regression.exe`) pass completely.
 6. **No Repository Pollution:** Working tree of tracked files remains clean; no checkpoints or extension binaries are tracked in Git.

@@ -69,14 +69,14 @@ This broke ordinary CPU execution, PyTorch native CUDA inference, and FastAPI ba
 ## 3. Implementation Details
 
 ### 3.1 Dynamic CUDA Discovery (`find_cuda_toolkit`)
-The discovery mechanism searches candidate paths in ordered priority without assuming a fixed path:
-1. `CUDA_HOME` environment variable (if directory contains `bin/nvcc.exe` and `include/cuda.h`).
-2. `CUDA_PATH` environment variable.
-3. `CUDA_PATH_V*` environment variables (e.g., `CUDA_PATH_V13_4`, `CUDA_PATH_V12_4`), sorted descending.
-4. `shutil.which("nvcc")` resolving the parent toolkit directory.
+The discovery mechanism checks explicit overrides first and otherwise searches candidate paths in ordered priority without assuming a fixed path (`custom_kernels/loader.py`):
+1. `CUDA_HOME` environment variable (returns immediately if valid—i.e., directory contains `bin/nvcc[.exe]` and `include/cuda.h`).
+2. `CUDA_PATH` environment variable (returns immediately if valid).
+3. `CUDA_PATH_V*` environment variables (e.g., `CUDA_PATH_V13_4`, `CUDA_PATH_V12_4`), sorted descending into the candidate list.
+4. `shutil.which("nvcc")` resolving the parent toolkit directory into the candidate list.
 5. Standard Windows installation paths (`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*`, `D:\...`, `E:\...`).
 6. Staging fallbacks in `%TEMP%` (`cuda_staging`, `cuda_12.4_staging`).
-7. Automatic PyTorch matching: If PyTorch was compiled for CUDA 12.4 (`torch.version.cuda == "12.4"`), candidate toolkits matching version 12.4 are prioritized to guarantee binary compatibility.
+7. **PyTorch Matching Across Fallback Candidates (Steps 3–6):** When neither `CUDA_HOME` nor `CUDA_PATH` is set (or valid), `find_cuda_toolkit` scans candidates collected from Steps 3–6 and prioritizes one matching `torch.version.cuda` (e.g., `12.4`), otherwise selecting the highest-priority candidate. Note that when `CUDA_HOME` or `CUDA_PATH` is explicitly set to a valid toolkit (such as CUDA `v13.4` in clean-clone environments), Step 1/Step 2 returns that toolkit directly.
 
 ### 3.2 Dynamic MSVC Detection (`find_msvc_environment`)
 1. Executes `vswhere.exe` (`%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe`) querying `-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64` to identify active Visual Studio installations.
