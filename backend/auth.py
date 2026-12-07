@@ -32,6 +32,9 @@ class AuthRateLimiter:
     Enforces maximum `max_failures` within `window_seconds`.
     Exceeding limit raises HTTP 429 Too Many Requests with Retry-After header.
     Guarantees atomic check-and-record under a single lock to eliminate TOCTOU races.
+
+    Single-process architecture note: state is held in-memory per process; production
+    deployments must run with a single worker (`--workers 1` / `WEB_CONCURRENCY=1`).
     """
 
     def __init__(self, max_failures: int = 10, window_seconds: float = 300.0):
@@ -144,46 +147,42 @@ class AuthRateLimiter:
 AUTH_RATE_LIMITER = AuthRateLimiter(max_failures=10, window_seconds=300.0)
 
 
-def get_trusted_client_ip(request: Request) -> str:
+def get_trusted_client_ip(request: Request, settings: Optional[Any] = None) -> str:
     """
     Safely extract client IP, preventing spoofed forwarding headers from bypassing rate limiting.
 
     Rules:
-    1. If direct connection (request.client.host) is not a trusted local loopback/proxy,
-       use request.client.host directly. External clients cannot spoof their TCP peer IP.
-    2. If direct connection is local loopback (127.0.0.1, ::1) indicating a local reverse proxy
-       (such as ngrok or cloudflared), inspect trusted proxy headers:
-       a. CF-Connecting-IP (set by Cloudflare edge).
-       b. Rightmost valid entry in X-Forwarded-For (since proxies append to the end,
-          preventing client-injected prefixes from being accepted).
-    3. Validate IP format using ipaddress; fallback to direct host if malformed.
+    1. If direct connection (request.client.host) is not a trusted reverse proxy or loopback
+       (per `is_trusted_proxy()` / `CUDA_ENGINE_TRUSTED_PROXIES`), return `request.client.host`
+       directly and ignore all forwarding headers.
+    2. If coming through a trusted proxy/tunnel:
+       a. Only honor `CF-Connecting-IP` when `settings.trust_cf_connecting_ip`
+          (`CUDA_ENGINE_TRUST_CF_HEADERS=1`) is explicitly enabled. Behind ngrok or other
+          proxies that do not strip client-supplied `CF-Connecting-IP`, this stays disabled.
+       b. Otherwise take the rightmost valid entry in `X-Forwarded-For` (since proxies append
+          to the end, preventing client-injected prefixes from being accepted).
+    3. Validate IP format using `ipaddress`; fallback to direct host if malformed.
     """
+    if settings is None:
+        settings = get_settings()
+
     direct_ip = request.client.host if request.client else "127.0.0.1"
 
-    # Check if direct connection is loopback
-    is_loopback = False
-    try:
-        ip_obj = ipaddress.ip_address(direct_ip)
-        is_loopback = ip_obj.is_loopback
-    except ValueError:
-        is_loopback = direct_ip in ("127.0.0.1", "localhost", "::1", "testclient")
-
-    if not is_loopback:
+    if not is_trusted_proxy(request, settings=settings):
         # Untrusted external peer; ignore forwarding headers to prevent header spoofing
         return direct_ip
 
-    # If coming through local tunnel proxy (cloudflared / ngrok / testclient)
-    # Check CF-Connecting-IP first
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip and cf_ip.strip():
-        val = cf_ip.strip()
-        try:
-            ipaddress.ip_address(val)
-            return val
-        except ValueError:
-            pass
+    # Only honor CF-Connecting-IP when explicitly configured for Cloudflare edge/tunnel
+    if bool(getattr(settings, "trust_cf_connecting_ip", False)):
+        cf_ip = request.headers.get("cf-connecting-ip")
+        if cf_ip and cf_ip.strip():
+            val = cf_ip.strip()
+            try:
+                return str(ipaddress.ip_address(val))
+            except ValueError:
+                pass
 
-    # Next check X-Forwarded-For: take the rightmost valid entry before local proxy
+    # Next check X-Forwarded-For: take the rightmost valid entry before trusted proxy
     xff = request.headers.get("x-forwarded-for")
     if xff and xff.strip():
         parts = [p.strip() for p in xff.split(",") if p.strip()]
@@ -223,6 +222,9 @@ class OwnerSessionManager:
     Issues HMAC-SHA256 signed tokens (<jti>.<exp>.<sig>) bound to an in-memory
     active session registry with per-session CSRF tokens and explicit revocation.
     Fails closed if CUDA_ENGINE_SESSION_SECRET is not configured.
+
+    Single-process architecture note: active session registry is held in-memory per process;
+    deployments must run with a single worker (`--workers 1` / `WEB_CONCURRENCY=1`).
     """
 
     def __init__(self) -> None:
@@ -379,7 +381,9 @@ def is_trusted_host(host_header: str, settings: Optional[Any] = None) -> bool:
     """
     if settings is None:
         settings = get_settings()
-    raw = (host_header or "").strip()
+    if not host_header or not isinstance(host_header, str) or "\r" in host_header or "\n" in host_header:
+        return False
+    raw = host_header.strip()
     if not raw or any(ch.isspace() for ch in raw) or "@" in raw or "/" in raw or "\\" in raw:
         return False
 
@@ -405,11 +409,11 @@ def is_trusted_host(host_header: str, settings: Optional[Any] = None) -> bool:
         if o_parsed.hostname and o_parsed.hostname.lower() == hostname:
             return True
 
-    # Allow explicitly configured CORS origin regex (e.g. *.trycloudflare.com)
+    # Allow explicitly configured CORS origin regex (e.g. *.trycloudflare.com, *.ngrok-free.app, *.onrender.com)
     regex = getattr(settings, "cors_origin_regex", "")
     if regex:
         try:
-            if re.match(regex, f"https://{raw}") or re.match(regex, f"https://{hostname}"):
+            if re.fullmatch(regex, f"https://{raw}") or re.fullmatch(regex, f"https://{hostname}"):
                 return True
         except re.error:
             pass
@@ -419,13 +423,20 @@ def is_trusted_host(host_header: str, settings: Optional[Any] = None) -> bool:
 
 def _is_origin_trusted(origin_val: str, request_host: str, settings: Any) -> bool:
     """Check if an Origin or Referer origin matches a verified trusted host or configured CORS origins."""
-    origin_norm = origin_val.strip().rstrip("/")
-    if not origin_norm:
+    if not origin_val or not isinstance(origin_val, str) or "\r" in origin_val or "\n" in origin_val:
+        return False
+    origin_raw = origin_val.strip()
+    if not origin_raw or any(ch.isspace() for ch in origin_raw):
         return False
 
+    origin_norm = origin_raw.rstrip("/")
     parsed = urlparse(origin_norm)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
+    if parsed.path or parsed.params or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        return False
+
+    canonical_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
     # 1. Exact same-host origin ONLY when request_host itself is a verified trusted host
     if request_host and is_trusted_host(request_host, settings) and parsed.netloc.lower() == request_host.lower():
@@ -433,14 +444,14 @@ def _is_origin_trusted(origin_val: str, request_host: str, settings: Any) -> boo
 
     # 2. Explicitly configured CORS origins
     allowed_origins = getattr(settings, "cors_origins", []) or []
-    if any(origin_norm.lower() == o.strip().rstrip("/").lower() for o in allowed_origins):
+    if any(canonical_origin == o.strip().rstrip("/").lower() for o in allowed_origins):
         return True
 
     # 3. Configured CORS origin regex
     regex = getattr(settings, "cors_origin_regex", "")
     if regex:
         try:
-            if re.match(regex, origin_norm):
+            if re.fullmatch(regex, canonical_origin):
                 return True
         except re.error:
             pass
@@ -456,31 +467,45 @@ def validate_trusted_origin(request: Request, settings: Optional[Any] = None) ->
     if settings is None:
         settings = get_settings()
 
-    host_header = (request.headers.get("host") or "").strip()
-    if host_header and not is_trusted_host(host_header, settings=settings):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Untrusted Host header (CSRF protection).",
-        )
+    raw_host = request.headers.get("host") or ""
+    if raw_host.strip() or "\r" in raw_host or "\n" in raw_host:
+        if not is_trusted_host(raw_host, settings=settings):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Untrusted Host header (CSRF protection).",
+            )
+    host_header = raw_host.strip()
 
-    origin = (request.headers.get("origin") or "").strip()
-    if origin:
-        if not _is_origin_trusted(origin, host_header, settings):
+    raw_origin = request.headers.get("origin") or ""
+    if raw_origin.strip() or "\r" in raw_origin or "\n" in raw_origin:
+        if not _is_origin_trusted(raw_origin, host_header, settings):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Untrusted request origin (CSRF protection).",
             )
         return
 
-    referer = (request.headers.get("referer") or "").strip()
-    if referer:
-        ref_parsed = urlparse(referer)
+    raw_referer = request.headers.get("referer") or ""
+    if raw_referer.strip() or "\r" in raw_referer or "\n" in raw_referer:
+        if "\r" in raw_referer or "\n" in raw_referer:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Untrusted request referer (CSRF protection).",
+            )
+        ref_parsed = urlparse(raw_referer.strip())
         ref_origin = f"{ref_parsed.scheme}://{ref_parsed.netloc}" if ref_parsed.scheme and ref_parsed.netloc else ""
         if not ref_origin or not _is_origin_trusted(ref_origin, host_header, settings):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Untrusted request referer (CSRF protection).",
             )
+
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-site request missing trusted Origin header (CSRF protection).",
+        )
 
 
 def validate_csrf_for_request(
@@ -528,7 +553,7 @@ def authenticate_owner_login(
 
     validate_trusted_origin(request, settings=settings)
 
-    client_ip = get_trusted_client_ip(request)
+    client_ip = get_trusted_client_ip(request, settings=settings)
     configured_key = (getattr(settings, "owner_key", None) or "").strip()
     session_secret = (getattr(settings, "session_secret", None) or "").strip()
     candidate = (provided_key or "").strip()

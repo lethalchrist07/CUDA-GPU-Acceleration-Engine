@@ -18,6 +18,28 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 logger = logging.getLogger("cuda_engine")
 
 
+def _resolve_demo_mode(host: str) -> bool:
+    """
+    Resolve demo_mode fail-closed for public/container deployments:
+    - If CUDA_ENGINE_DEMO_MODE is explicitly set, honor its boolean value.
+    - If unset, fail closed to True when binding a non-loopback host (e.g. 0.0.0.0, ::)
+      or when running inside a container/cloud runtime (RENDER, KUBERNETES, /.dockerenv).
+    - Local loopback (127.0.0.1 / localhost / ::1) outside containers defaults to False.
+    """
+    raw = os.getenv("CUDA_ENGINE_DEMO_MODE")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    normalized_host = (host or "").strip().lower()
+    is_loopback_host = normalized_host in ("127.0.0.1", "localhost", "::1")
+    is_cloud_or_container = bool(
+        os.getenv("RENDER")
+        or os.getenv("RENDER_EXTERNAL_URL")
+        or os.getenv("KUBERNETES_SERVICE_HOST")
+        or Path("/.dockerenv").exists()
+    )
+    return (not is_loopback_host) or is_cloud_or_container
+
+
 @dataclass
 class EngineSettings:
     """Production configuration settings with environment variable overrides."""
@@ -41,7 +63,7 @@ class EngineSettings:
     cors_origin_regex: str = field(
         default_factory=lambda: os.getenv(
             "CUDA_ENGINE_CORS_ORIGIN_REGEX",
-            r"^https://.*(\.ngrok-free\.app|\.ngrok\.app|\.ngrok\.io|\.trycloudflare\.com|\.github\.io|\.pages\.dev)$",
+            r"^https://[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.ngrok-free\.app|\.ngrok\.app|\.ngrok\.io|\.trycloudflare\.com|\.onrender\.com)$",
         )
     )
     log_level: str = field(
@@ -60,7 +82,10 @@ class EngineSettings:
         default_factory=lambda: float(os.getenv("CUDA_ENGINE_THERMAL_LIMIT_C", "82.0"))
     )
     demo_mode: bool = field(
-        default_factory=lambda: os.getenv("CUDA_ENGINE_DEMO_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+        default_factory=lambda: _resolve_demo_mode(os.getenv("CUDA_ENGINE_HOST", "127.0.0.1"))
+    )
+    trust_cf_connecting_ip: bool = field(
+        default_factory=lambda: os.getenv("CUDA_ENGINE_TRUST_CF_HEADERS", "0").strip().lower() in ("1", "true", "yes", "on")
     )
     owner_key: str = field(
         default_factory=lambda: os.getenv("CUDA_ENGINE_OWNER_KEY", "").strip()

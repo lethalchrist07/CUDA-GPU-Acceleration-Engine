@@ -51,7 +51,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Error shutting down training orchestrator: {e}")
     try:
-        ModelServer.unload_model("all")
+        ModelServer.unload_model("all", is_owner=True)
     except Exception as e:
         logger.warning(f"Error unloading serving models: {e}")
     try:
@@ -200,7 +200,7 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
     settings = get_settings()
     app = FastAPI(
         title="CUDA Acceleration Engine",
-        version="1.0.0",
+        version="1.2.0",
         description="FastAPI service for GPU benchmarks, AI training records, telemetry, and live ResNet-18 model serving.",
         lifespan=lifespan,
     )
@@ -209,7 +209,15 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
         "allow_origins": settings.cors_origins,
         "allow_credentials": True,
         "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
-        "allow_headers": ["*"],
+        "allow_headers": [
+            "Accept",
+            "Authorization",
+            "Content-Type",
+            "X-CSRF-Token",
+            "X-Owner-Key",
+            "ngrok-skip-browser-warning",
+            "cf-access-token",
+        ],
     }
     if getattr(settings, "cors_origin_regex", None):
         cors_kwargs["allow_origin_regex"] = settings.cors_origin_regex
@@ -415,11 +423,23 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
         }
 
     @app.get("/api/checkpoints")
-    def checkpoints(force_rehash: bool = False):
+    def checkpoints(request: Request, force_rehash: bool = False):
+        current_settings = get_settings()
+        if force_rehash and current_settings.demo_mode and not is_owner_authorized(request, settings=current_settings):
+            raise HTTPException(
+                status_code=403,
+                detail="Forced checkpoint rehashing requires owner authorization in public demo mode.",
+            )
         return store.checkpoints_catalog(force_rehash=force_rehash)
 
     @app.get("/api/checkpoints/{checkpoint_id}")
-    def checkpoint_detail(checkpoint_id: str, force_rehash: bool = False):
+    def checkpoint_detail(checkpoint_id: str, request: Request, force_rehash: bool = False):
+        current_settings = get_settings()
+        if force_rehash and current_settings.demo_mode and not is_owner_authorized(request, settings=current_settings):
+            raise HTTPException(
+                status_code=403,
+                detail="Forced checkpoint rehashing requires owner authorization in public demo mode.",
+            )
         catalog = store.checkpoints_catalog(force_rehash=force_rehash)
         for c in catalog.get("checkpoints", []):
             if c["id"] == checkpoint_id:
@@ -433,8 +453,9 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
     @app.post("/api/models/load")
     def load_model(req: LoadModelRequest, request: Request):
         try:
-            is_owner = is_owner_authorized(request)
-            if settings.demo_mode and not is_owner:
+            current_settings = get_settings()
+            is_owner = is_owner_authorized(request, settings=current_settings)
+            if current_settings.demo_mode and not is_owner:
                 if req.checkpoint is not None and str(req.checkpoint).strip() != "":
                     raise HTTPException(
                         status_code=403,
@@ -466,10 +487,11 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
     @app.post("/api/models/unload")
     def unload_model(request: Request):
         try:
-            is_owner = is_owner_authorized(request)
-            if settings.demo_mode and not is_owner:
+            current_settings = get_settings()
+            is_owner = is_owner_authorized(request, settings=current_settings)
+            if current_settings.demo_mode and not is_owner:
                 raise HTTPException(status_code=403, detail="Model unloading is forbidden in public demo mode.")
-            return ModelServer.unload_model()
+            return ModelServer.unload_model(is_owner=is_owner)
         except HTTPException:
             raise
         except Exception as exc:
@@ -478,16 +500,17 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
     @app.post("/api/models/predict")
     def predict(req: PredictRequest, request: Request):
         try:
-            is_owner = is_owner_authorized(request)
-            if settings.demo_mode and not is_owner and req.tensor is not None:
+            current_settings = get_settings()
+            is_owner = is_owner_authorized(request, settings=current_settings)
+            if current_settings.demo_mode and not is_owner and req.tensor is not None:
                 def _count_floats(obj):
                     if isinstance(obj, (list, tuple)):
                         return sum(_count_floats(x) for x in obj)
                     return 1
-                if _count_floats(req.tensor) > settings.demo_max_tensor_floats:
+                if _count_floats(req.tensor) > current_settings.demo_max_tensor_floats:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"Input tensor exceeds maximum allowed {settings.demo_max_tensor_floats} floats in demo mode.",
+                        detail=f"Input tensor exceeds maximum allowed {current_settings.demo_max_tensor_floats} floats in demo mode.",
                     )
             return ModelServer.predict(sample_index=req.sample_index, tensor_data=req.tensor, is_owner=is_owner)
         except HTTPException:
@@ -500,8 +523,9 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
     @app.post("/api/models/generate")
     def generate_text(req: GenerateTextRequest, request: Request):
         try:
-            is_owner = is_owner_authorized(request)
-            if settings.demo_mode and not is_owner:
+            current_settings = get_settings()
+            is_owner = is_owner_authorized(request, settings=current_settings)
+            if current_settings.demo_mode and not is_owner:
                 if req.checkpoint is not None and str(req.checkpoint).strip() != "":
                     cleaned = str(req.checkpoint).strip().replace("\\", "/").lower()
                     is_approved_50m = (
@@ -515,9 +539,9 @@ def create_app(root: Path = PROJECT_ROOT) -> FastAPI:
                             detail="Arbitrary checkpoint paths are forbidden in demo mode. Only approved public model IDs are permitted.",
                         )
                 # Clamp generation parameters in demo mode
-                req.max_new_tokens = min(max(1, req.max_new_tokens), settings.demo_max_gen_tokens)
-                if req.prompt and len(req.prompt) > settings.demo_max_prompt_chars:
-                    req.prompt = req.prompt[:settings.demo_max_prompt_chars]
+                req.max_new_tokens = min(max(1, req.max_new_tokens), current_settings.demo_max_gen_tokens)
+                if req.prompt and len(req.prompt) > current_settings.demo_max_prompt_chars:
+                    req.prompt = req.prompt[:current_settings.demo_max_prompt_chars]
             elif req.checkpoint:
                 resolved_model_name = req.model_name or ("NEXORA GPT-86.8M" if "50m" in str(req.checkpoint) else "NEXORA GPT-100M")
                 ModelServer.load_model(
