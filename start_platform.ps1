@@ -1,4 +1,4 @@
-# start_platform.ps1 - CUDA GPU Acceleration Engine Platform Launcher
+﻿# start_platform.ps1 - CUDA GPU Acceleration Engine Platform Launcher
 $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -21,11 +21,63 @@ if (-not (Test-Path $pythonExe)) {
 Write-Host "[*] Checking Python environment: $pythonExe" -ForegroundColor Yellow
 & $pythonExe -c "import torch; print('[+] PyTorch:', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| Device:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'None')"
 
-# Check if frontend production bundle is built
-$distIndex = "$projectRoot\frontend\dist\index.html"
-if (-not (Test-Path $distIndex)) {
-    Write-Host "[*] Building frontend static bundle for production..." -ForegroundColor Yellow
-    npm --prefix "$projectRoot\frontend" run build
+# Helper: verify dist/index.html and all referenced hashed /assets/* files exist
+function Test-FrontendDistValid {
+    param([string]$DistDir)
+    $indexPath = Join-Path $DistDir "index.html"
+    if (-not (Test-Path -LiteralPath $indexPath -PathType Leaf)) {
+        return $false
+    }
+    $html = Get-Content -LiteralPath $indexPath -Raw -Encoding UTF8
+    if ([string]::IsNullOrEmpty($html)) {
+        return $false
+    }
+    $matches = [regex]::Matches($html, '(?:src|href)="(/assets/[^"]+)"')
+    if ($matches.Count -eq 0) {
+        return $false
+    }
+    foreach ($m in $matches) {
+        $rel = $m.Groups[1].Value.TrimStart('/').Replace('/', '\')
+        $assetPath = Join-Path $DistDir $rel
+        if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+# Ensure frontend static production bundle and referenced assets exist
+$frontendDir = Join-Path $projectRoot "frontend"
+$distDir = Join-Path $frontendDir "dist"
+$nodeModulesDir = Join-Path $frontendDir "node_modules"
+
+if (-not (Test-FrontendDistValid -DistDir $distDir)) {
+    Write-Host "[*] Production frontend bundle missing or incomplete. Building static assets..." -ForegroundColor Yellow
+
+    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        Write-Host "[-] Node.js / npm was not found on PATH. Please install Node.js 18+ and retry." -ForegroundColor Red
+        exit 1
+    }
+
+    if (-not (Test-Path -LiteralPath $nodeModulesDir -PathType Container)) {
+        Write-Host "[*] Frontend dependencies not found (frontend\node_modules). Running npm ci..." -ForegroundColor Yellow
+        & npm --prefix $frontendDir ci
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[-] Frontend dependency installation (npm ci) failed!" -ForegroundColor Red
+            exit 1
+        }
+    }
+
+    & npm --prefix $frontendDir run build
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[-] Frontend build failed!" -ForegroundColor Red
+        exit 1
+    }
+
+    if (-not (Test-FrontendDistValid -DistDir $distDir)) {
+        Write-Host "[-] Frontend build completed, but dist\index.html or referenced hashed assets are missing!" -ForegroundColor Red
+        exit 1
+    }
 }
 
 # 1. Start Single-Server Production Service

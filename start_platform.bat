@@ -26,15 +26,46 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: Ensure frontend static production bundle is built
-if not exist "%PROJECT_ROOT%frontend\dist\index.html" (
-    echo [*] Production frontend bundle not detected. Building static assets...
-    call npm --prefix "%PROJECT_ROOT%frontend" run build
-    if errorlevel 1 (
-        echo [-] Frontend build failed!
-        pause
-        exit /b 1
-    )
+:: Ensure frontend static production bundle and referenced assets exist
+set "NEED_FRONTEND_BUILD=0"
+if not exist "%PROJECT_ROOT%frontend\dist\index.html" set "NEED_FRONTEND_BUILD=1"
+if "!NEED_FRONTEND_BUILD!"=="0" "%PYTHON_EXE%" -B -c "import re, sys; from pathlib import Path; dist = Path(sys.argv[1]); html = (dist / 'index.html').read_text(encoding='utf-8'); q = chr(34); refs = re.findall(r'(?:src|href)=' + q + r'(/assets/[^' + q + r']+)' + q, html); sys.exit(0 if refs and all((dist / r.lstrip('/')).is_file() for r in refs) else 1)" "%PROJECT_ROOT%frontend\dist"
+if errorlevel 1 set "NEED_FRONTEND_BUILD=1"
+if "!NEED_FRONTEND_BUILD!"=="1" echo [*] Production frontend bundle missing or incomplete. Building static assets...
+set "NPM_MISSING=0"
+if "!NEED_FRONTEND_BUILD!"=="1" where npm >nul 2>&1
+if "!NEED_FRONTEND_BUILD!"=="1" if errorlevel 1 set "NPM_MISSING=1"
+if "!NPM_MISSING!"=="1" (
+    echo [-] Node.js / npm was not found on PATH. Please install Node.js 18+ and retry.
+    pause
+    exit /b 1
+)
+set "NEED_NPM_CI=0"
+if "!NEED_FRONTEND_BUILD!"=="1" if not exist "%PROJECT_ROOT%frontend\node_modules" set "NEED_NPM_CI=1"
+if "!NEED_NPM_CI!"=="1" echo [*] Frontend dependencies not found ^(frontend\node_modules^). Running npm ci...
+set "NPM_CI_ERR=0"
+if "!NEED_NPM_CI!"=="1" call npm --prefix "%PROJECT_ROOT%frontend" ci
+if "!NEED_NPM_CI!"=="1" if errorlevel 1 set "NPM_CI_ERR=1"
+if "!NPM_CI_ERR!"=="1" (
+    echo [-] Frontend dependency installation ^(npm ci^) failed!
+    pause
+    exit /b 1
+)
+set "NPM_BUILD_ERR=0"
+if "!NEED_FRONTEND_BUILD!"=="1" call npm --prefix "%PROJECT_ROOT%frontend" run build
+if "!NEED_FRONTEND_BUILD!"=="1" if errorlevel 1 set "NPM_BUILD_ERR=1"
+if "!NPM_BUILD_ERR!"=="1" (
+    echo [-] Frontend build failed!
+    pause
+    exit /b 1
+)
+set "POST_BUILD_ERR=0"
+if "!NEED_FRONTEND_BUILD!"=="1" "%PYTHON_EXE%" -B -c "import re, sys; from pathlib import Path; dist = Path(sys.argv[1]); idx = dist / 'index.html'; html = idx.read_text(encoding='utf-8') if idx.is_file() else ''; q = chr(34); refs = re.findall(r'(?:src|href)=' + q + r'(/assets/[^' + q + r']+)' + q, html); sys.exit(0 if refs and all((dist / r.lstrip('/')).is_file() for r in refs) else 1)" "%PROJECT_ROOT%frontend\dist"
+if "!NEED_FRONTEND_BUILD!"=="1" if errorlevel 1 set "POST_BUILD_ERR=1"
+if "!POST_BUILD_ERR!"=="1" (
+    echo [-] Frontend build completed, but dist\index.html or referenced hashed assets are missing!
+    pause
+    exit /b 1
 )
 
 echo [*] Starting Single-Server Production Daemon on http://127.0.0.1:8000...
