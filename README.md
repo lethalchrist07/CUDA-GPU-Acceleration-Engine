@@ -156,6 +156,8 @@ Launch both the backend and frontend simultaneously with automated environment c
 .\start_platform.ps1
 ```
 
+On clean Windows clones (requires Node.js 18+ / `npm` on `PATH`), `start_platform.bat`, `start_platform.ps1`, and `start_public_demo.bat` automatically run `npm --prefix frontend ci` when `frontend/node_modules` is absent before building missing or incomplete `frontend/dist` assets.
+
 ### Manual Individual Service Launch
 
 **Terminal 1 — FastAPI Backend Daemon (Port 8000)**:
