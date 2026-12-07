@@ -57,19 +57,37 @@ def test_02_cors_options_preflight_post_with_headers(demo_client):
     assert "content-type" in allow_hdrs or "*" in allow_hdrs
 
 
-def test_03_cors_options_preflight_github_pages(demo_client):
-    """Verify CORS preflight OPTIONS succeeds for GitHub Pages origin."""
-    origin = "https://lethalchrist07.github.io"
-    resp = demo_client.options(
+def test_03_cors_options_preflight_github_pages(demo_client, monkeypatch):
+    """Wildcard GitHub Pages origins are rejected by default, and succeed only when explicitly configured."""
+    attacker_origin = "https://attacker.github.io"
+    resp_default = demo_client.options(
         "/api/overview",
         headers={
-            "Origin": origin,
+            "Origin": attacker_origin,
             "Access-Control-Request-Method": "GET",
         },
     )
-    assert resp.status_code == 200
-    assert resp.headers.get("access-control-allow-origin") == origin
-    assert resp.headers.get("access-control-allow-credentials") == "true"
+    assert resp_default.status_code == 400 or resp_default.headers.get("access-control-allow-origin") is None
+
+    explicit_origin = "https://lethalchrist07.github.io"
+    monkeypatch.setenv("CUDA_ENGINE_CORS_ORIGINS", explicit_origin)
+    from backend.config import reload_settings
+    reload_settings()
+    try:
+        opted_in_client = TestClient(create_app())
+        resp = opted_in_client.options(
+            "/api/overview",
+            headers={
+                "Origin": explicit_origin,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") == explicit_origin
+        assert resp.headers.get("access-control-allow-credentials") == "true"
+    finally:
+        monkeypatch.delenv("CUDA_ENGINE_CORS_ORIGINS", raising=False)
+        reload_settings()
 
 
 def test_04_cors_disallowed_origin_rejected(demo_client):

@@ -108,7 +108,7 @@ def test_public_demo_mode() -> Dict[str, Any]:
     status, body, _, headers = make_request("/api/health")
     mode = body.get("mode")
     version = body.get("version")
-    assert_1 = (status == 200 and mode == "public-demo" and version == "1.0.0")
+    assert_1 = (status == 200 and mode == "public-demo" and version == "1.2.0")
     results["T01_Health_Demo_Mode"] = {
         "status": "PASS" if assert_1 else "FAIL",
         "http_status": status,

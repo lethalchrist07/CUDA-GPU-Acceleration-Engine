@@ -3,8 +3,7 @@
 .venv
 .venv*
 frontend/node_modules
-frontend/src
-frontend/public
+frontend/dist
 __pycache__
 *.pyc
 *.pyo
@@ -13,6 +12,11 @@ __pycache__
 tests/
 scratch/
 dist/
+.env
+.env.*
+data/*.db
+results/.digest_cache.json
+results/*.stage*_test_backup
 results/phase2_verification_20261016/original_run/benchmark_suite.exe
 checkpoints/**/*.pt
 !checkpoints/test_checkpoint.pt

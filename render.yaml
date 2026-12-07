@@ -1,5 +1,8 @@
-# Render Blueprint Specification for NEXORA v1.0.0 Production Web Service
+# Render Blueprint Specification for NEXORA v1.2.0 Production Web Service
 # Reference: https://render.com/docs/blueprint-spec
+# Single-worker requirement: OwnerSessionManager and AuthRateLimiter hold state in-memory;
+# always preserve WEB_CONCURRENCY=1 (and --workers 1 in Dockerfile CMD).
+# Optional Owner Mode: set CUDA_ENGINE_OWNER_KEY and CUDA_ENGINE_SESSION_SECRET in Render Dashboard.
 
 services:
   - type: web
@@ -14,6 +17,18 @@ services:
         value: 0.0.0.0
       - key: CUDA_ENGINE_ENV
         value: production
+      - key: CUDA_ENGINE_DEMO_MODE
+        value: "1"
+      - key: CUDA_ENGINE_SESSION_COOKIE_SECURE
+        value: "1"
+      - key: CUDA_ENGINE_TRUST_CF_HEADERS
+        value: "0"
+      - key: CUDA_ENGINE_TRUSTED_HOSTS
+        value: nexora-gpu-acceleration-engine.onrender.com
+      - key: CUDA_ENGINE_CORS_ORIGINS
+        value: https://nexora-gpu-acceleration-engine.onrender.com
+      - key: WEB_CONCURRENCY
+        value: "1"
       - key: CUDA_ENGINE_DEVICE
         value: cpu
       - key: NEXORA_FORCE_FALLBACK

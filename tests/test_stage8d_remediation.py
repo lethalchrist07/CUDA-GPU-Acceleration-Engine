@@ -31,7 +31,7 @@ def test_01_health_public_demo():
     data = resp.json()
     assert data["status"] == "ok"
     assert data["mode"] == "public-demo"
-    assert data["version"] == "1.0.0"
+    assert data["version"] == "1.2.0"
 
 
 def test_02_generate_approved_50m_model_path_accepted():
