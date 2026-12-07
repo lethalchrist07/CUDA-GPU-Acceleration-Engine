@@ -412,6 +412,13 @@ def matmul(a: torch.Tensor, b: torch.Tensor, output_fp32: bool = False) -> torch
     return MatmulFunction.apply(a, b, output_fp32)
 
 
+def matmul_wmma(a: torch.Tensor, b: torch.Tensor, output_fp32: bool = False) -> torch.Tensor:
+    """Autograd-enabled Ampere Tensor Core WMMA matrix multiplication."""
+    if a.dtype != torch.float16 or b.dtype != torch.float16:
+        raise ValueError("matmul_wmma requires float16 inputs")
+    return MatmulFunction.apply(a, b, output_fp32)
+
+
 # ============================================================================
 # 9. Neural Network Module: CustomLinear
 # ============================================================================
@@ -487,5 +494,6 @@ __all__ = [
     "fused_bias_activation",
     "MatmulFunction",
     "matmul",
+    "matmul_wmma",
     "CustomLinear",
 ]
