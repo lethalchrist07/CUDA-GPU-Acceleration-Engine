@@ -320,6 +320,8 @@ class TestPackagingAndDeploymentManifests:
         assert "--workers 1" in df
         assert "USER nexora" in df
         assert "chmod -R 777" not in df
+        assert '"torch>=2.4.0,<2.7.0"' in df
+        assert " torch>=2.4.0,<2.7.0 " not in df
 
     def test_dockerignore_supports_clean_clone_frontend_build_and_excludes_secrets(self):
         di = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8")

@@ -36,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install PyTorch CPU first to avoid downloading multi-gigabyte CUDA binaries on Render
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir torch>=2.4.0,<2.7.0 --index-url https://download.pytorch.org/whl/cpu
+    pip install --no-cache-dir "torch>=2.4.0,<2.7.0" --index-url https://download.pytorch.org/whl/cpu
 
 # Install remaining production dependencies
 COPY requirements.txt .
@@ -64,4 +64,4 @@ USER nexora
 EXPOSE 8000
 
 # Start single-worker Uvicorn, dynamically binding to Render's PORT environment variable
-CMD ["sh", "-c", "uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+CMD ["sh", "-c", "exec uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
