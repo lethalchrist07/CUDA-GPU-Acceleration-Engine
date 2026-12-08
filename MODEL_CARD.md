@@ -41,7 +41,7 @@ This Model Card provides standardized documentation for the two autoregressive t
 
 ### 2.1 Model 1: NEXORA GPT-86.8M (Certified Production Foundation)
 `NEXORA GPT-86.8M` is a causal, decoder-only transformer language model engineered to maximize autoregressive inference throughput and numerical stability within consumer GPU memory budgets (<= 6GB VRAM).
-- **Attention Mechanism:** 12 multi-head self-attention heads with scaled dot-product attention and causal masking, accelerated via custom fused CUDA FlashAttention kernels.
+- **Attention Mechanism:** 12 multi-head self-attention heads with causal masking implemented via native PyTorch Scaled Dot-Product Attention (`torch.nn.functional.scaled_dot_product_attention` / `F.scaled_dot_product_attention`), leveraging PyTorch's available optimized attention backends (such as FlashAttention-2 or memory-efficient attention) rather than custom NEXORA CUDA FlashAttention kernels.
 - **Normalization & Activation:** Pre-layer normalization (`layer_norm_eps = 1e-5`) with standard Gaussian Error Linear Unit (`GELU`) activations.
 - **Weight Tying:** The input embedding matrix and the final output projection matrix share weights, reducing total parameter footprint by 1.57M parameters ($2048 \times 768$) while stabilizing output token logit representations.
 - **KV-Cache Acceleration:** Integrated key-value caching reduces sequential autoregressive generation latency to **17.68 – 18.49 ms/token** (54.1 – 56.6 tokens/sec warm throughput on mobile Ampere silicon).
@@ -150,7 +150,7 @@ The pretraining records establish two distinct serialized model checkpoints, as 
 
 ### 6.1 Intended Use Cases
 1. **Edge & Consumer GPU Benchmarking:** Validating transformer execution speed, memory footprint, and thermal stability on low-VRAM (<= 6GB) consumer workstations.
-2. **CUDA Kernel Research & Profiling:** Serving as an authentic computational workload for testing custom fused CUDA kernels (FlashAttention, fused RMSNorm, fused GELU).
+2. **CUDA Kernel Research & Profiling:** Serving as an authentic computational workload for benchmarking native PyTorch SDPA alongside custom CUDA kernels (such as fused Bias+GELU and future experimental kernels).
 3. **Academic & Systems Demonstration:** Demonstrating end-to-end full-stack integration between low-level CUDA C++ kernels, FastAPI services, and React 18 user interfaces.
 4. **Offline Local Language Modeling:** Running local causal language generation without external API dependencies or cloud telemetry.
 
@@ -247,7 +247,7 @@ is licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
 To view a copy of this license, visit: https://creativecommons.org/licenses/by/4.0/
 or read the full legal text at: https://creativecommons.org/licenses/by/4.0/legalcode.txt
 
-Original Model Repository: https://github.com/project/cuda-acceleration-engine
+Original Model Repository: https://github.com/lethalchrist07/CUDA-GPU-Acceleration-Engine
 Original Checkpoint SHA-256: ABCD0FE7B305CD1CEF7809359CA7128F0AC94BED592A188F8432329CA1406AAC
 Pretraining Corpus: 36 Classical Literature, Historical Science & Open RFC Works (100% Public Domain)
 ```
@@ -259,7 +259,7 @@ Pretraining Corpus: 36 Classical Literature, Historical Science & Open RFC Works
   author={CUDA GPU Acceleration Engine Contributors},
   year={2026},
   publisher={GitHub / Hugging Face},
-  howpublished={\url{https://github.com/project/cuda-acceleration-engine}},
+  howpublished={\url{https://github.com/lethalchrist07/CUDA-GPU-Acceleration-Engine}},
   note={Licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0)}
 }
 ```

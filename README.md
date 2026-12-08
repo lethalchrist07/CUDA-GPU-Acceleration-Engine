@@ -35,7 +35,7 @@ Modern GPU engineering requires connecting low-level kernel efficiency with safe
 
 1. **Custom CUDA C++ Kernel Design:** Implement shared-memory tiled GEMM, FP16 WMMA Tensor Core matmul (`wmma::mma_sync`), and single-pass fused Bias+GELU epilogue kernels with PyTorch `torch.autograd.Function` bindings ([custom_kernels/autograd.py](custom_kernels/autograd.py)).
 2. **Evidence-Based Adaptive Execution:** Dynamically route workloads between PyTorch native SDPA / cuBLASLt epilogue fusion and custom CUDA kernels depending on operational phase (forward inference vs. gradient backward pass).
-3. **Safe Single-GPU Orchestration:** Enforce strict GPU mutual-exclusion locking, SQLite job persistence, cooperative step-bounded cancellation, and live NVML thermal safeguards ($75^\circ\text{C}$ warning, $83^\circ\text{C}$ critical cutoff).
+3. **Safe Single-GPU Orchestration:** Enforce strict GPU mutual-exclusion locking, SQLite job persistence, cooperative step-bounded cancellation, and live NVML thermal safeguards ($75^\circ\text{C}$ warning and public-demo temperature limit, $82^\circ\text{C}$ default critical cutoff).
 4. **Production-Hardened Public Serving:** Serve the compiled React SPA and FastAPI API from a single hardened process featuring fail-closed demo/container detection, `HttpOnly`/`Secure`/`SameSite=Lax` signed owner sessions, CSRF origin validation, proxy-aware rate limiting, and non-root multi-stage Docker packaging.
 
 ---
@@ -308,7 +308,7 @@ Performance & Stability Domains:    5 / 5 PASS (100.0%)
 Cumulative Hardening Tests:         34 / 34 PASS (100.0%)
 Total Repository Test Catalog:      787 Tests Collected
 Measured VRAM Leakage:              0.0000 MB across all test batteries
-Thermal Safety Boundary:            SAFE (Peak 59.09 C vs 75 C warning / 83 C cutoff)
+Thermal Safety Boundary:            SAFE (Peak 59.09 C vs 75 C warning & demo limit / 82 C default cutoff)
 ```
 
 ### Security, Container, Launcher & Production Verification (`v1.2.0`)
